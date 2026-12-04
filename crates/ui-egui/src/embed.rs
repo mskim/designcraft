@@ -86,8 +86,18 @@ pub fn tool_allowed(id: &str) -> bool {
     TOOLS.contains(&id)
 }
 
-pub fn command_allowed(id: &str, _params: &Value) -> bool {
+pub fn command_allowed(id: &str, params: &Value) -> bool {
+    if id == "object.fit" {
+        return fit_allowed(params);
+    }
     ALLOWED.contains(&id) || !DENIED.iter().any(|p| id.starts_with(p))
+}
+
+/// Object › Fitting moves or scales the placed graphic inside its frame, as an image frame's
+/// content may move (`contentMoved`): every mode but Fit Frame to Content, which resizes the
+/// frame. Locked frames (every unlabelled one) are left as they are.
+fn fit_allowed(params: &Value) -> bool {
+    params.get("mode").and_then(Value::as_str).unwrap_or("fitProportionally") != "fitFrameToContent"
 }
 
 /// The tools studio mode may use: selecting, panning and zooming. Nothing on the page is typed or drawn.
@@ -421,6 +431,9 @@ pub enum Kind {
     Table,
     /// A picture book's speech bubble: a group (its shape and its text frame) moved freely, not on the grid.
     Bubble,
+    /// A picture book page's (or pastedown's) full-page picture: the frame stays where it is,
+    /// the picture in it moves and scales (`contentMoved`), as an image's does.
+    Picture,
 }
 
 impl Kind {
@@ -430,6 +443,7 @@ impl Kind {
             "lead" => Some(Self::Lead),
             "table" => Some(Self::Table),
             "bubble" => Some(Self::Bubble),
+            "picture" => Some(Self::Picture),
             _ => None,
         }
     }
@@ -504,9 +518,15 @@ pub fn paragraph_texts(story: &Story) -> Vec<String> {
     story.para_ranges().into_iter().map(|r| story.slice(r).to_string()).collect()
 }
 
-/// Each movable labelled frame on the document's pages (top level): label → (id, bounds).
+/// Each movable labelled frame on the document's pages (top level): label → (id, bounds). Not a
+/// `picture:` frame, which stays where it is.
 pub fn labelled_bounds(doc: &Document) -> BTreeMap<String, (ItemId, Rect)> {
-    doc.spreads.iter().flat_map(|sp| &sp.items).filter(|i| Kind::of(&i.label).is_some()).map(|i| (i.label.clone(), (i.id, i.bounds()))).collect()
+    doc.spreads
+        .iter()
+        .flat_map(|sp| &sp.items)
+        .filter(|i| Kind::of(&i.label).is_some_and(|k| k != Kind::Picture))
+        .map(|i| (i.label.clone(), (i.id, i.bounds())))
+        .collect()
 }
 
 /// A table's place among its story's tables, in text order (as the source map numbers them).
@@ -587,6 +607,34 @@ fn graphic_xf(i: &Item) -> Option<[f64; 6]> {
     }
 }
 
+/// Whether a placed graphic's transform (graphic → frame space) only scales and translates: no
+/// rotation, shear or flip. The scale may differ between the axes.
+fn upright(xf: [f64; 6]) -> bool {
+    let [a, b, c, d, ..] = xf;
+    xf.iter().all(|v| v.is_finite()) && b.abs() < 1e-6 && c.abs() < 1e-6 && a > 1e-9 && d > 1e-9
+}
+
+/// Whether a frame's picture may move inside it (`contentMoved`): an `image:` or `picture:` frame's.
+pub fn content_movable(label: &str) -> bool {
+    matches!(Kind::of(label), Some(Kind::Image | Kind::Picture))
+}
+
+/// Whether `o` → `i` is an image's or picture's content moved or scaled inside the frame, which
+/// the embed allows (and reports as `contentMoved`): an `image:` or `picture:` frame still
+/// holding a placed graphic, its transform changed and still upright ([`upright`]). The frame
+/// itself unmoved is the caller's check.
+fn content_moved(o: &Item, i: &Item) -> bool {
+    content_movable(&i.label) && graphic_xf(o).is_some() && graphic_xf(i).is_some_and(|xf| upright(xf) && graphic_xf(o) != Some(xf))
+}
+
+/// A placed graphic's bounds on its spread: the whole graphic, the part its frame crops away
+/// included. None for a frame without one. (A top-level item: its spread space is its parent's.)
+pub fn graphic_bounds(i: &Item) -> Option<Rect> {
+    let Content::Graphic(g) = &i.content else { return None };
+    let (w, h) = g.size;
+    Some((i.xf * g.xf).transform_rect_bbox(Rect::new(0.0, 0.0, w, h)))
+}
+
 /// The stories whose text (or a cell's) changed.
 fn changed_stories(last: &Document, cur: &Document) -> BTreeSet<StoryId> {
     cur.stories
@@ -598,9 +646,13 @@ fn changed_stories(last: &Document, cur: &Document) -> BTreeSet<StoryId> {
 
 /// Whether the items changed only as an embed allows from `last` to `cur`: labelled frames moved
 /// or resized, and Smart Text Reflow's pages and frames of the primary story added or removed.
-/// A `bubble:` group moves as one labelled frame.
+/// A `bubble:` group moves as one labelled frame; a `picture:` frame doesn't move at all. An
+/// `image:` or `picture:` frame's placed graphic may move or scale inside the unmoved frame (the
+/// content grabber, its handles, Object › Fitting), as long as it isn't rotated, sheared or
+/// flipped ([`content_moved`]).
 /// Ok holds the frames reflow added (to lock); Err(()) is any other change: a new or removed item,
-/// an unlabelled item moved, a label changed, a labelled one rotated, sheared, flipped or re-cropped.
+/// an unlabelled item moved, a label changed, a labelled one rotated, sheared, flipped or re-cropped
+/// (but an image's content moved as above).
 #[allow(clippy::result_unit_err)]
 pub fn structural_change(last: &Document, cur: &Document) -> Result<Vec<ItemId>, ()> {
     let primary = cur.settings.primary_story.or(last.settings.primary_story);
@@ -608,6 +660,8 @@ pub fn structural_change(last: &Document, cur: &Document) -> Result<Vec<ItemId>,
     let pages = cur.page_count().cmp(&last.page_count());
     let text = changed_stories(last, cur);
     let (old, new) = (items(last), items(cur));
+    // Only a frame on the page itself, not one in a group, is reported (`content_moves`).
+    let top: BTreeSet<ItemId> = cur.spreads.iter().flat_map(|sp| &sp.items).map(|i| i.id).collect();
     let mut added = Vec::new();
     for (id, i) in &new {
         let Some(o) = old.get(id) else {
@@ -621,13 +675,18 @@ pub fn structural_change(last: &Document, cur: &Document) -> Result<Vec<ItemId>,
             return Err(());
         }
         let moved = !same_rect(o.bounds(), i.bounds());
+        if Kind::of(&i.label) == Some(Kind::Picture) && moved {
+            // A picture book's picture frame stays where the page puts it.
+            return Err(());
+        }
         if Kind::of(&i.label).is_some() {
-            let recropped = !moved && graphic_xf(o) != graphic_xf(i);
+            let recropped = !moved && graphic_xf(o) != graphic_xf(i) && !(top.contains(id) && content_moved(o, i));
             if orientation(o).iter().zip(orientation(i)).any(|(a, b)| (a - b).abs() > 1e-6) || recropped {
                 return Err(());
             }
-        } else if moved && !i.text_frame().is_some_and(|t| text.contains(&t.story)) {
-            // An auto-sizing frame grows with its text; nothing else moves an unlabelled item.
+        } else if (moved && !i.text_frame().is_some_and(|t| text.contains(&t.story))) || graphic_xf(o) != graphic_xf(i) {
+            // An auto-sizing frame grows with its text; nothing else moves an unlabelled item,
+            // or the graphic in it.
             return Err(());
         }
     }
@@ -759,6 +818,30 @@ pub fn frame_moves(last: &Document, cur: &Document) -> Vec<FrameMove> {
     out
 }
 
+/// The `image:` and `picture:` frames whose placed graphic moved or was scaled inside them from `last` to
+/// `cur`, the frame itself unmoved (a frame that moved or resized is a [`frame_moves`] one only,
+/// whatever its graphic did with it), as `ContentMoved`: the frame's and the whole graphic's
+/// bounds in the coordinates of the frame's page.
+pub fn content_moves(last: &Document, cur: &Document) -> Vec<EmbedEvent> {
+    let before = items(last);
+    let mut out = Vec::new();
+    for sp in &cur.spreads {
+        for i in &sp.items {
+            let Some(o) = before.get(&i.id) else { continue };
+            let frame = i.bounds();
+            if o.label != i.label || !same_rect(o.bounds(), frame) || !content_moved(o, i) {
+                continue;
+            }
+            let Some(content) = graphic_bounds(i) else { continue };
+            let Some(page) = cur.page_of_item(i.id) else { continue };
+            let Some(p) = cur.page_loc(page).and_then(|(si, pi)| cur.spreads.get(si)?.pages.get(pi)) else { continue };
+            let rect = |r: Rect| [r.x0 - p.x, r.y0, r.width(), r.height()];
+            out.push(EmbedEvent::ContentMoved { label: i.label.clone(), page, frame: rect(frame), content: rect(content) });
+        }
+    }
+    out
+}
+
 /// What an embedded editor tells its host (embed_protocol turns these into messages).
 #[derive(Clone, Debug, PartialEq)]
 pub enum EmbedEvent {
@@ -783,6 +866,15 @@ pub enum EmbedEvent {
         label: String,
         page: usize,
         rect: [f64; 4],
+    },
+    /// An `image:` or `picture:` frame's placed graphic moved or scaled inside the unmoved frame: its label, the
+    /// frame's 0-based page, and the frame's and the whole graphic's bounds (the part cropped away
+    /// included) as `[x, y, width, height]` in points, in that page's coordinates. Not snapped.
+    ContentMoved {
+        label: String,
+        page: usize,
+        frame: [f64; 4],
+        content: [f64; 4],
     },
     Spreads(usize),
     Tool(&'static str),
@@ -871,6 +963,18 @@ mod tests {
         ] {
             assert!(command_allowed(id, &Value::Null), "{id}");
         }
+    }
+
+    #[test]
+    fn fitting_is_allowed_but_fit_frame_to_content() {
+        use serde_json::json;
+        for mode in ["fillProportionally", "fitProportionally", "fitContentToFrame", "centerContent"] {
+            assert!(command_allowed("object.fit", &json!({"mode": mode})), "{mode}");
+        }
+        assert!(command_allowed("object.fit", &json!({})), "fitProportionally by default");
+        assert!(!command_allowed("object.fit", &json!({"mode": "fitFrameToContent", "axis": "height"})));
+        assert!(!command_allowed("object.fittingOptions", &json!({"autoFit": true})));
+        assert!(!studio_command_allowed("object.fit", &json!({"mode": "fillProportionally"})), "nor in studio");
     }
 
     #[test]
@@ -1113,6 +1217,14 @@ mod tests {
         assert_eq!(Kind::of("bubble:7.0"), Some(Kind::Bubble));
         assert_eq!(Kind::of("bubble"), None);
         assert_eq!(story_name("bubble:7.0"), None); // its text story stays unnamed: the embed rejects text edits there
+    }
+
+    #[test]
+    fn picture_labels_are_a_frame_kind_whose_content_moves() {
+        assert_eq!(Kind::of("picture:0"), Some(Kind::Picture));
+        assert_eq!(story_name("picture:0"), None);
+        assert!(content_movable("picture:0") && content_movable("image:4"));
+        assert!(!content_movable("table:7") && !content_movable("bubble:1") && !content_movable("lead:6") && !content_movable("story:main"));
     }
 
     #[test]
@@ -1456,6 +1568,233 @@ mod tests {
             assert_eq!(count(&app), before + 1);
             assert_eq!(app.embed_poll(0.0), vec![EmbedEvent::Rejected("change")]);
             assert_eq!(count(&app), before);
+        }
+
+        /// A 200 × 100 px graphic, as a PNG.
+        fn png_base64() -> String {
+            let png = designcraft_render::Rendered { width: 200, height: 100, pixels: vec![200u8; 200 * 100 * 4] }.to_png();
+            designcraft_engine::cmd::base64_encode(&png)
+        }
+
+        /// Three facing pages with a 200 × 180 pt frame on page 2 (0-based 1, the left page of
+        /// spread 1) holding a placed 200 × 100 px graphic, the frame labelled `label` when given;
+        /// not yet embedded. Returns (app, the frame).
+        fn placed(label: Option<&str>) -> (DesignApp, u64) {
+            let mut app = DesignApp::new(Session::new(), Services { inbox: Some(Inbox::default()), ..Default::default() });
+            app.run("file.new", json!({"pages": 3, "facingPages": true})).unwrap();
+            let x = app.session.active().unwrap().doc.spreads[1].pages[0].x;
+            let frame = app.run("frame.create", json!({"spread": 1, "rect": [x + 60.0, 80.0, x + 260.0, 260.0], "content": "graphic"})).unwrap();
+            let id = frame["id"].as_u64().unwrap();
+            app.run("file.place", json!({"base64": png_base64(), "name": "a.png", "frame": id})).unwrap();
+            if let Some(l) = label {
+                app.run("object.label", json!({"label": l, "ids": [id]})).unwrap();
+            }
+            (app, id)
+        }
+
+        /// [`placed`], in embed mode with a grid, its load's first events gone.
+        fn placed_doc(label: Option<&str>) -> (DesignApp, u64) {
+            let (mut app, id) = placed(label);
+            let grid = grid_of(&app);
+            app.embed_begin(EmbedConfig { grid: Some(grid), ..Default::default() });
+            let _ = app.embed_poll(0.0);
+            (app, id)
+        }
+
+        /// The frame's bounds and its whole graphic's, as `[x, y, width, height]` on page 2
+        /// (the left page of spread 1).
+        fn on_page(app: &DesignApp, id: u64) -> ([f64; 4], [f64; 4]) {
+            let d = &app.session.active().unwrap().doc;
+            let px = d.spreads[1].pages[0].x;
+            let i = d.item(ItemId(id)).unwrap();
+            let r = |r: Rect| [r.x0 - px, r.y0, r.width(), r.height()];
+            (r(i.bounds()), r(graphic_bounds(i).unwrap()))
+        }
+
+        fn near(a: [f64; 4], b: [f64; 4]) -> bool {
+            a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.01)
+        }
+
+        /// The one `ContentMoved` in `events`: (label, page, frame, content).
+        fn the_content_move(events: &[EmbedEvent]) -> (&str, usize, [f64; 4], [f64; 4]) {
+            let [EmbedEvent::ContentMoved { label, page, frame, content }] = events else { panic!("{events:?}") };
+            (label, *page, *frame, *content)
+        }
+
+        #[test]
+        fn only_an_image_frames_content_may_move_inside_it() {
+            for (label, allowed) in [
+                (Some("image:1"), true),
+                (Some("picture:0"), true),
+                (Some("table:7"), false),
+                (Some("lead:6"), false),
+                (Some("bubble:1"), false),
+                (None, false),
+            ] {
+                let (mut app, id) = placed(label);
+                let last = app.session.active().unwrap().doc.clone();
+                app.session.execute("transform.move", &json!({"ids": [id], "dx": 10, "dy": 5, "content": true})).unwrap();
+                let cur = app.session.active().unwrap().doc.clone();
+                assert_eq!(structural_change(&last, &cur), if allowed { Ok(vec![]) } else { Err(()) }, "{label:?}");
+                assert_eq!(content_moves(&last, &cur).len(), usize::from(allowed), "{label:?}");
+            }
+        }
+
+        #[test]
+        fn content_moved_inside_an_image_frame_reports_the_frame_and_the_whole_graphic() {
+            let (mut app, id) = placed_doc(Some("image:1"));
+            let (frame, was) = on_page(&app, id);
+            app.session.execute("transform.move", &json!({"ids": [id], "dx": -20, "dy": 15, "content": true})).unwrap();
+            let events = app.embed_poll(0.1);
+            let (label, page, f, content) = the_content_move(&events);
+            assert_eq!((label, page), ("image:1", 1));
+            assert!(near(f, frame), "{f:?} vs {frame:?}");
+            assert!(near(content, [was[0] - 20.0, was[1] + 15.0, was[2], was[3]]), "{content:?} vs {was:?}");
+            // Kept, not snapped or undone.
+            let (now_frame, now) = on_page(&app, id);
+            assert!(near(now_frame, frame) && near(now, content));
+            assert_eq!(app.embed_poll(0.2), []);
+            // Undo is a change like any other: the graphic goes back, and says so.
+            app.run("edit.undo", json!({})).unwrap();
+            let events = app.embed_poll(0.3);
+            assert!(near(the_content_move(&events).3, was));
+        }
+
+        #[test]
+        fn a_drag_on_the_content_grabber_moves_the_image_inside_its_frame() {
+            let (mut app, id) = placed_doc(Some("image:1"));
+            let (frame, was) = on_page(&app, id);
+            let (x, y) = {
+                let d = &app.session.active().unwrap().doc;
+                let c = d.item(ItemId(id)).unwrap().bounds().center();
+                let r = CanvasLayout::new(d, false).page_rect(d, 1).unwrap();
+                (r.x0 + (c.x - d.spreads[1].pages[0].x), r.y0 + c.y)
+            };
+            let v = app.view_info();
+            let _ = app.session.pointer(&PointerEvent::new(PointerKind::Down, x, y), v);
+            let _ = app.session.pointer(&PointerEvent::new(PointerKind::Drag, x + 20.0, y + 15.0), v);
+            let _ = app.session.pointer(&PointerEvent::new(PointerKind::Drag, x + 40.0, y + 30.0), v);
+            let _ = app.session.pointer(&PointerEvent::new(PointerKind::Up, x + 40.0, y + 30.0), v);
+            let events = app.embed_poll(0.1);
+            let (label, page, f, content) = the_content_move(&events);
+            assert_eq!((label, page), ("image:1", 1));
+            assert!(near(f, frame), "the frame stays: {f:?} vs {frame:?}");
+            // x moved by the drag (y may land a point or two off it: smart guides).
+            assert!((content[0] - (was[0] + 40.0)).abs() < 0.5, "{content:?} vs {was:?}");
+            assert!((content[2] - was[2]).abs() < 0.01 && (content[3] - was[3]).abs() < 0.01, "same size");
+        }
+
+        #[test]
+        fn fitting_the_content_scales_it_inside_the_frame_and_is_reported() {
+            let (mut app, id) = placed_doc(Some("image:1"));
+            let (frame, _) = on_page(&app, id);
+            // Off where any fitting would put it.
+            app.session.execute("transform.move", &json!({"ids": [id], "dx": 7, "dy": 9, "content": true})).unwrap();
+            let _ = the_content_move(&app.embed_poll(0.05));
+            app.run("selection.set", json!({"ids": [id]})).unwrap();
+            // Fill Frame Proportionally, through the command filter (Object › Fitting).
+            app.run("object.fit", json!({"mode": "fillProportionally"})).unwrap();
+            let events = app.embed_poll(0.1);
+            let (label, _, f, c) = the_content_move(&events);
+            assert_eq!(label, "image:1");
+            assert!(near(f, frame));
+            // It covers the frame at the graphic's own proportions (200 × 100), touching two sides.
+            assert!(c[0] <= f[0] + 0.01 && c[1] <= f[1] + 0.01 && c[0] + c[2] >= f[0] + f[2] - 0.01 && c[1] + c[3] >= f[1] + f[3] - 0.01, "{c:?}");
+            assert!((c[2] / c[3] - 2.0).abs() < 1e-6, "{c:?}");
+            assert!((c[3] - f[3]).abs() < 0.01, "{c:?}");
+            // Fit Frame to Content would resize the frame: refused.
+            assert!(refused(app.run("object.fit", json!({"mode": "fitFrameToContent"}))));
+        }
+
+        #[test]
+        fn content_scaled_unevenly_is_reported_as_it_is() {
+            let (mut app, id) = placed_doc(Some("image:1"));
+            let (frame, was) = on_page(&app, id);
+            app.run("transform.set", json!({"ids": [id], "content": true, "scaleX": 150, "scaleY": 120})).unwrap();
+            let events = app.embed_poll(0.1);
+            let (_, _, f, c) = the_content_move(&events);
+            assert!(near(f, frame));
+            assert!((c[2] / c[3] - (was[2] / was[3]) * 1.5 / 1.2).abs() < 1e-6, "{c:?} vs {was:?}");
+        }
+
+        #[test]
+        fn the_fitting_shortcuts_reach_the_content_but_fit_frame_to_content_doesnt() {
+            let (mut app, id) = placed_doc(Some("image:1"));
+            let (frame, _) = on_page(&app, id);
+            app.run("selection.set", json!({"ids": [id]})).unwrap();
+            // Object › Fitting › Fit Content to Frame (Cmd+Alt+E): stretched to the frame.
+            app.run("fit.contentToFrame", json!({})).unwrap();
+            let events = app.embed_poll(0.1);
+            let (_, _, f, c) = the_content_move(&events);
+            assert!(near(f, frame) && near(c, frame), "{c:?} vs {frame:?}");
+            assert!(refused(app.run("fit.frameToContent", json!({}))));
+            assert_eq!(app.embed_poll(0.2), []);
+        }
+
+        #[test]
+        fn content_rotated_or_sheared_is_undone() {
+            for change in [json!({"rotation": 10}), json!({"shear": 10})] {
+                let (mut app, id) = placed_doc(Some("image:1"));
+                let before = on_page(&app, id);
+                let mut params = json!({"ids": [id], "content": true});
+                params.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+                app.run("transform.set", params).unwrap();
+                assert_ne!(on_page(&app, id), before, "{change}");
+                assert_eq!(app.embed_poll(0.1), [EmbedEvent::Rejected("change")], "{change}");
+                assert_eq!(on_page(&app, id), before, "{change}");
+            }
+        }
+
+        #[test]
+        fn content_moved_in_a_table_frame_is_still_undone() {
+            let (mut app, id) = placed_doc(Some("table:7"));
+            let before = on_page(&app, id);
+            app.session.execute("transform.move", &json!({"ids": [id], "dx": 10, "dy": 5, "content": true})).unwrap();
+            assert_ne!(on_page(&app, id), before);
+            assert_eq!(app.embed_poll(0.1), [EmbedEvent::Rejected("change")]);
+            assert_eq!(on_page(&app, id), before);
+        }
+
+        #[test]
+        fn a_frame_resized_with_its_content_is_a_frame_move_only() {
+            let (mut app, id) = placed_doc(Some("image:1"));
+            let b = bounds(&app, id);
+            let (from, to) = ([b.x0, b.y0, b.x1, b.y1], [b.x0, b.y0, b.x1 + 40.0, b.y1 + 30.0]);
+            app.session.execute("transform.resize", &json!({"from": from, "to": to, "ids": [id], "content": true})).unwrap();
+            let events = app.embed_poll(0.1);
+            assert!(matches!(events.as_slice(), [EmbedEvent::FrameMoved { .. }]), "{events:?}");
+            app.session.execute("transform.move", &json!({"ids": [id], "dx": 60, "dy": 0})).unwrap();
+            let events = app.embed_poll(0.2);
+            assert!(matches!(events.as_slice(), [EmbedEvent::FrameMoved { .. }]), "{events:?}");
+        }
+
+        #[test]
+        fn a_pending_text_edit_goes_before_the_content_move() {
+            let mut app = DesignApp::new(Session::new(), Services { inbox: Some(Inbox::default()), ..Default::default() });
+            app.run("file.new", json!({"pages": 1, "primaryTextFrame": true})).unwrap();
+            let doc = app.session.active().unwrap().doc.clone();
+            let sid = doc.settings.primary_story.unwrap();
+            app.run("object.label", json!({"label": "story:main", "ids": [doc.story(sid).unwrap().frames[0].0]})).unwrap();
+            app.run("text.select", json!({"story": sid.0, "anchor": 0, "focus": 0})).unwrap();
+            app.run("text.insert", json!({"text": "첫 문단\n둘째 문단"})).unwrap();
+            let id = app.run("frame.create", json!({"rect": [60, 400, 260, 580], "content": "graphic"})).unwrap()["id"].as_u64().unwrap();
+            app.run("file.place", json!({"base64": png_base64(), "name": "a.png", "frame": id})).unwrap();
+            app.run("object.label", json!({"label": "image:1", "ids": [id]})).unwrap();
+            let grid = grid_of(&app);
+            app.embed_begin(EmbedConfig { grid: Some(grid), ..Default::default() });
+            let _ = app.embed_poll(0.0);
+            app.run("text.select", json!({"story": sid.0, "anchor": 0, "focus": 0})).unwrap();
+            app.run("text.insert", json!({"text": "고친 "})).unwrap();
+            assert_eq!(app.embed_poll(0.1), [], "the caret is still in its paragraph");
+            app.session.execute("transform.move", &json!({"ids": [id], "dx": 5, "dy": 5, "content": true})).unwrap();
+            let events = app.embed_poll(0.2);
+            let [EmbedEvent::TextEdited { story, paragraph: 0, text, cell: None }, EmbedEvent::ContentMoved { label, page: 0, .. }] =
+                events.as_slice()
+            else {
+                panic!("{events:?}")
+            };
+            assert_eq!((story.as_str(), text.as_str(), label.as_str()), ("main", "고친 첫 문단", "image:1"));
+            assert_eq!(app.embed_poll(2.0), [], "sent once");
         }
 
         #[test]
@@ -2359,6 +2698,19 @@ mod tests {
                 self.frame(app, vec![button(to, false)]);
                 self.frame(app, vec![]);
             }
+
+            /// A primary press at spread 0's point `from`, a drag in steps to `to`, the release.
+            fn drag(&mut self, app: &mut DesignApp, from: (f64, f64), to: (f64, f64)) {
+                let (a, b) = (Self::screen(app, on_canvas(app, from.0, from.1)), Self::screen(app, on_canvas(app, to.0, to.1)));
+                let button =
+                    |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                self.frame(app, vec![egui::Event::PointerMoved(a), button(a, true)]);
+                for k in 1..=4 {
+                    self.frame(app, vec![egui::Event::PointerMoved(a + (b - a) * (k as f32 / 4.0))]);
+                }
+                self.frame(app, vec![button(b, false)]);
+                self.frame(app, vec![]);
+            }
         }
 
         #[test]
@@ -2551,16 +2903,24 @@ mod tests {
             }
 
             #[test]
-            fn a_graphic_selected_as_content_is_the_hosts_rather_than_rejected() {
-                let mut app = DesignApp::new(Session::new(), Services { inbox: Some(Inbox::default()), ..Default::default() });
-                app.run("file.new", json!({"pages": 1})).unwrap();
-                let id = app.run("frame.create", json!({"rect": [60, 80, 260, 260], "content": "graphic"})).unwrap()["id"].as_u64().unwrap();
-                let png = designcraft_render::Rendered { width: 200, height: 100, pixels: vec![200u8; 200 * 100 * 4] }.to_png();
-                let base64 = designcraft_engine::cmd::base64_encode(&png);
-                app.run("file.place", json!({"base64": base64, "name": "a.png", "frame": id})).unwrap();
-                app.run("object.label", json!({"label": "image:1", "ids": [id]})).unwrap();
-                let grid = grid_of(&app);
-                app.embed_begin(EmbedConfig { grid: Some(grid), ..Default::default() });
+            fn an_arrow_moves_an_images_content_and_comes_back_as_content_moved() {
+                let (mut app, id) = placed_doc(Some("image:1"));
+                let mut canvas = Canvas::new(&mut app);
+                let _ = app.embed_poll(0.0);
+                app.run("selection.set", json!({"ids": [id], "content": true})).unwrap();
+                let (frame, was) = on_page(&app, id);
+                canvas.frame(&mut app, bare(Key::ArrowRight));
+                let events = app.embed_poll(0.1);
+                assert!(unused(&events).is_empty(), "{events:?}");
+                let (label, page, f, content) = the_content_move(&events);
+                assert_eq!((label, page), ("image:1", 1));
+                assert!(near(f, frame), "the frame stays");
+                assert!(near(content, [was[0] + 1.0, was[1], was[2], was[3]]), "{content:?} vs {was:?}");
+            }
+
+            #[test]
+            fn content_selected_in_another_labelled_frame_is_the_hosts_rather_than_rejected() {
+                let (mut app, id) = placed_doc(Some("table:7"));
                 let mut canvas = Canvas::new(&mut app);
                 let _ = app.embed_poll(0.0);
                 app.run("selection.set", json!({"ids": [id], "content": true})).unwrap();
@@ -2608,6 +2968,147 @@ mod tests {
                 let mut app = DesignApp::new(Session::new(), Services { inbox: Some(Inbox::default()), ..Default::default() });
                 app.run("file.new", json!({})).unwrap();
                 assert!(!app.embed_unused_key(Key::ArrowRight, Modifiers::NONE));
+            }
+        }
+
+        /// A picture book page (`picture:`): the frame stays, its picture moves.
+        mod pictures {
+            use super::*;
+            use egui::{Key, Modifiers};
+
+            struct Page {
+                app: DesignApp,
+                canvas: Canvas,
+                picture: u64,
+                bubble: u64,
+                /// The page's width and height.
+                size: (f64, f64),
+            }
+
+            /// One page filled by a `picture:0` frame holding a placed 200 × 100 px graphic, and a
+            /// `bubble:1` group over the page's middle (where the picture's content grabber is), in
+            /// embed mode without a grid, its load's first events gone.
+            fn picture_page() -> Page {
+                let mut app = DesignApp::new(Session::new(), Services { inbox: Some(Inbox::default()), ..Default::default() });
+                app.run("file.new", json!({"pages": 1})).unwrap();
+                let (w, h) = {
+                    let p = &app.session.active().unwrap().doc.spreads[0].pages[0];
+                    (p.width, p.height)
+                };
+                let picture = app.run("frame.create", json!({"rect": [0, 0, w, h], "content": "graphic"})).unwrap()["id"].as_u64().unwrap();
+                app.run("file.place", json!({"base64": png_base64(), "name": "a.png", "frame": picture})).unwrap();
+                app.run("object.label", json!({"label": "picture:0", "ids": [picture]})).unwrap();
+                let (cx, cy) = (w / 2.0, h / 2.0);
+                let a = app.run("frame.create", json!({"rect": [cx - 60.0, cy - 40.0, cx + 60.0, cy + 40.0], "content": "graphic"})).unwrap();
+                let b = app.run("frame.create", json!({"rect": [cx - 40.0, cy - 20.0, cx + 40.0, cy + 20.0], "content": "text"})).unwrap();
+                let ids = json!([a["id"].as_u64().unwrap(), b["id"].as_u64().unwrap()]);
+                let bubble = app.run("object.group", json!({"ids": ids})).unwrap()["id"].as_u64().unwrap();
+                app.run("object.label", json!({"label": "bubble:1", "ids": [bubble]})).unwrap();
+                app.embed_begin(EmbedConfig::default());
+                let canvas = Canvas::new(&mut app);
+                let _ = app.embed_poll(0.0);
+                Page { app, canvas, picture, bubble, size: (w, h) }
+            }
+
+            /// The item's bounds and its graphic's (if any), as `[x, y, width, height]` on page 1.
+            fn rects(app: &DesignApp, id: u64) -> ([f64; 4], Option<[f64; 4]>) {
+                let i = app.session.active().unwrap().doc.item(ItemId(id)).unwrap().clone();
+                let r = |r: Rect| [r.x0, r.y0, r.width(), r.height()];
+                (r(i.bounds()), graphic_bounds(&i).map(r))
+            }
+
+            #[test]
+            fn a_drag_on_the_picture_moves_its_content_not_the_frame() {
+                let Page { mut app, mut canvas, picture, size: (w, h), .. } = picture_page();
+                app.run("selection.set", json!({"ids": []})).unwrap();
+                let (frame, Some(was)) = rects(&app, picture) else { panic!() };
+                assert!(near(frame, [0.0, 0.0, w, h]));
+                // Beside the bubble, nothing selected: a plain press on the picture.
+                canvas.drag(&mut app, (w * 0.2, h * 0.5), (w * 0.2 + 40.0, h * 0.5));
+                let st = app.session.active().unwrap();
+                assert!(st.selection.content && st.selection.items == [ItemId(picture)], "the press took the picture's content");
+                let events = app.embed_poll(0.1);
+                let (label, page, f, content) = the_content_move(&events);
+                assert_eq!((label, page), ("picture:0", 0));
+                assert!(near(f, frame), "the frame stays: {f:?}");
+                assert!((content[0] - (was[0] + 40.0)).abs() < 0.5, "{content:?} vs {was:?}");
+                assert!((content[2] - was[2]).abs() < 0.01 && (content[3] - was[3]).abs() < 0.01, "same size");
+                assert!(near(rects(&app, picture).0, frame));
+            }
+
+            #[test]
+            fn the_picture_frame_never_moves_and_never_reports_frame_moved() {
+                let Page { mut app, mut canvas, picture, .. } = picture_page();
+                let before = rects(&app, picture);
+                // Moved as a frame anyway (it's selected as one): taken back.
+                app.session.execute("transform.move", &json!({"ids": [picture], "dx": 30, "dy": 20})).unwrap();
+                assert_ne!(rects(&app, picture), before);
+                assert_eq!(app.embed_poll(0.1), [EmbedEvent::Rejected("change")]);
+                assert_eq!(rects(&app, picture), before);
+                // Resized: the same.
+                let b = bounds(&app, picture);
+                let (from, to) = ([b.x0, b.y0, b.x1, b.y1], [b.x0, b.y0, b.x1 - 50.0, b.y1 - 50.0]);
+                app.session.execute("transform.resize", &json!({"from": from, "to": to, "ids": [picture]})).unwrap();
+                assert_eq!(app.embed_poll(0.2), [EmbedEvent::Rejected("change")]);
+                assert_eq!(rects(&app, picture), before);
+                // The frame selected, an arrow has nothing to move: the host's, and nothing changes.
+                app.run("selection.set", json!({"ids": [picture]})).unwrap();
+                let doc = app.session.active().unwrap().doc.clone();
+                canvas.frame(
+                    &mut app,
+                    vec![egui::Event::Key { key: Key::ArrowRight, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }],
+                );
+                assert_eq!(app.embed_poll(0.3), [EmbedEvent::UnusedKey("ArrowRight")]);
+                assert!(Arc::ptr_eq(&app.session.active().unwrap().doc, &doc));
+            }
+
+            #[test]
+            fn an_arrow_moves_the_selected_picture_content() {
+                let Page { mut app, mut canvas, picture, .. } = picture_page();
+                app.run("selection.set", json!({"ids": [picture], "content": true})).unwrap();
+                let (frame, Some(was)) = rects(&app, picture) else { panic!() };
+                canvas.frame(
+                    &mut app,
+                    vec![egui::Event::Key { key: Key::ArrowDown, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }],
+                );
+                let events = app.embed_poll(0.1);
+                let (label, page, f, content) = the_content_move(&events);
+                assert_eq!((label, page), ("picture:0", 0));
+                assert!(near(f, frame));
+                assert!(near(content, [was[0], was[1] + 1.0, was[2], was[3]]), "{content:?} vs {was:?}");
+            }
+
+            #[test]
+            fn fitting_reaches_the_picture_content() {
+                let Page { mut app, picture, .. } = picture_page();
+                app.run("selection.set", json!({"ids": [picture]})).unwrap();
+                app.run("object.fit", json!({"mode": "fitProportionally"})).unwrap();
+                let events = app.embed_poll(0.1);
+                assert_eq!(the_content_move(&events).0, "picture:0");
+            }
+
+            #[test]
+            fn a_bubble_over_the_picture_still_moves_as_a_bubble() {
+                let Page { mut app, mut canvas, picture, bubble, size: (w, h) } = picture_page();
+                // The picture's content selected: its grabber sits in the page's middle, under the bubble.
+                app.run("selection.set", json!({"ids": [picture], "content": true})).unwrap();
+                let pic = rects(&app, picture);
+                let (was, _) = rects(&app, bubble);
+                canvas.drag(&mut app, (w / 2.0, h / 2.0), (w / 2.0 + 40.0, h / 2.0 + 30.0));
+                let events = app.embed_poll(0.1);
+                let [EmbedEvent::BubbleMoved { label, page: 0, rect }] = events.as_slice() else { panic!("{events:?}") };
+                assert_eq!(label, "bubble:1");
+                assert!((rect[0] - (was[0] + 40.0)).abs() < 0.5, "{rect:?} vs {was:?}");
+                assert_eq!(rects(&app, picture), pic, "the picture stays as it was");
+                assert_eq!(app.session.active().unwrap().selection.items, [ItemId(bubble)]);
+                // And with nothing selected first, the same.
+                app.run("selection.set", json!({"ids": []})).unwrap();
+                let (was, _) = rects(&app, bubble);
+                let c = (was[0] + was[2] / 2.0, was[1] + was[3] / 2.0);
+                canvas.drag(&mut app, c, (c.0 - 20.0, c.1));
+                let events = app.embed_poll(0.2);
+                assert!(matches!(events.as_slice(), [EmbedEvent::BubbleMoved { .. }]), "{events:?}");
+                assert_eq!(rects(&app, picture), pic);
             }
         }
 

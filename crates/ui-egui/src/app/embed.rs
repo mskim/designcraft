@@ -167,9 +167,10 @@ impl DesignApp {
     /// `unusedKey` with the next poll and returns true: the key is the host's, and the tool
     /// mustn't see it. What an arrow can move: under the type tool, the caret; under the selection
     /// tool, a selected object that isn't locked (nearly every frame here is, and a click selects
-    /// one all the same). Not a placed graphic selected as content: the poll would take that back
-    /// with `rejected`. The check comes first because a move of locked frames is an edit that
-    /// changes nothing: it would leave an empty undo step behind for every press.
+    /// one all the same) but a `picture:` frame (it stays put); with the selection being content,
+    /// an `image:` or `picture:` frame's placed graphic (it moves inside the frame, reported as
+    /// `contentMoved`), and nothing else (the poll would take that back with `rejected`). The check comes first because a move of locked frames is
+    /// an edit that changes nothing: it would leave an empty undo step behind for every press.
     pub fn embed_unused_key(&mut self, key: egui::Key, modifiers: egui::Modifiers) -> bool {
         if !self.embed.as_ref().is_some_and(embed::Embed::proofread) || !modifiers.is_none() {
             return false;
@@ -178,7 +179,22 @@ impl DesignApp {
         let Some(st) = self.session.active() else { return false };
         let moves = match self.session.tool_id() {
             "type" => st.selection.text.is_some(),
-            _ => !st.selection.content && designcraft_engine::cmd::has_editable_selection(&self.session).is_ok(),
+            _ if st.selection.content => st
+                .selection
+                .items
+                .iter()
+                .filter_map(|id| st.doc.item(*id))
+                .any(|i| !i.locked && embed::content_movable(&i.label) && matches!(i.content, designcraft_doc::Content::Graphic(_))),
+            // A picture frame stays put: the arrow would only be taken back.
+            _ => {
+                designcraft_engine::cmd::has_editable_selection(&self.session).is_ok()
+                    && st
+                        .selection
+                        .items
+                        .iter()
+                        .filter_map(|id| st.doc.item(*id))
+                        .any(|i| !i.locked && embed::Kind::of(&i.label) != Some(embed::Kind::Picture))
+            }
         };
         if moves {
             return false;
@@ -186,6 +202,41 @@ impl DesignApp {
         let Some(e) = self.embed.as_mut() else { return false };
         e.outbox.push(embed::EmbedEvent::UnusedKey(name));
         true
+    }
+
+    /// A primary press at canvas point `p` with the selection tool in a 교정/교열 embed, before the
+    /// tool sees it. A `picture:` frame (a picture book's full-page picture) stays where it is but
+    /// its picture moves: a press on it selects its content, so the tool's drag moves the picture
+    /// (as a press on selected content does), never the frame. A press on anything else in front
+    /// (a bubble) while a picture's content is selected drops that selection first, so the
+    /// picture's content grabber (the page's middle) and handles don't take a press meant for
+    /// what's on top; the tool then picks it as usual. A press on nothing leaves the selection to
+    /// the tool (the picture's handles may lie past the page). Changes nothing in the document.
+    pub fn embed_press(&mut self, p: designcraft_geom::Point, view: designcraft_engine::ViewInfo) {
+        if !self.embed.as_ref().is_some_and(embed::Embed::proofread) || self.session.tool_id() != "selection" {
+            return;
+        }
+        let Some(hit) = self.session.hit_top_level(p, view) else { return };
+        let Some(st) = self.session.active() else { return };
+        let picture = |id: &designcraft_doc::ItemId| {
+            st.doc.item(*id).is_some_and(|i| {
+                !i.locked && embed::Kind::of(&i.label) == Some(embed::Kind::Picture) && matches!(i.content, designcraft_doc::Content::Graphic(_))
+            })
+        };
+        let sel = &st.selection;
+        let params = if picture(&hit) {
+            if sel.content && sel.items == [hit] {
+                return;
+            }
+            json!({"ids": [hit.0], "content": true})
+        } else if sel.content && sel.items.iter().any(picture) {
+            json!({"ids": []})
+        } else {
+            return;
+        };
+        if let Err(e) = self.session.execute("selection.set", &params) {
+            log::warn!("embed: selection.set failed: {e}");
+        }
     }
 
     /// Studio mode's `load`: closes every open document, opens each of `documents` (name, file
@@ -428,6 +479,13 @@ impl DesignApp {
                     self.embed_lock_ids(&added);
                     for m in embed::frame_moves(&last, &cur) {
                         events.extend(if m.kind == embed::Kind::Bubble { self.embed_free(&m) } else { self.embed_snap(&m) });
+                    }
+                    let moved = embed::content_moves(&last, &cur);
+                    if !moved.is_empty() {
+                        // The paragraph being corrected goes first, so the host has its text.
+                        let pending = self.embed.as_mut().and_then(|e| e.pending_text.take());
+                        events.extend(pending.and_then(|p| self.embed_text_event(&p.change)));
+                        events.extend(moved);
                     }
                 }
             }

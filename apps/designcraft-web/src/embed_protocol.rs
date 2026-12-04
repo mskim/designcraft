@@ -147,6 +147,10 @@ pub fn event(e: &EmbedEvent) -> Value {
         EmbedEvent::BubbleMoved { label, page, rect: [x, y, width, height] } => {
             json!({"type": "frameMoved", "label": label, "page": page, "rect": {"x": x, "y": y, "width": width, "height": height}})
         }
+        EmbedEvent::ContentMoved { label, page, frame, content } => {
+            let rect = |[x, y, width, height]: [f64; 4]| json!({"x": x, "y": y, "width": width, "height": height});
+            json!({"type": "contentMoved", "label": label, "page": page, "frame": rect(*frame), "content": rect(*content)})
+        }
         EmbedEvent::Spreads(count) => json!({"type": "spreads", "count": count}),
         EmbedEvent::Tool(tool) => json!({"type": "tool", "tool": tool}),
         EmbedEvent::Rejected(reason) => json!({"type": "rejected", "reason": reason}),
@@ -401,6 +405,18 @@ mod tests {
         assert_eq!(
             event(&e),
             json!({"type": "frameMoved", "label": "bubble:7.0", "page": 1, "rect": {"x": 120.0, "y": 90.0, "width": 140.5, "height": 60.0}})
+        );
+    }
+
+    #[test]
+    fn a_content_move_names_the_frame_and_the_whole_graphic_on_its_page() {
+        let e =
+            EmbedEvent::ContentMoved { label: "image:4".into(), page: 0, frame: [56.7, 80.25, 220.0, 160.0], content: [30.5, 60.0, 300.0, 225.0] };
+        assert_eq!(
+            event(&e),
+            json!({"type": "contentMoved", "label": "image:4", "page": 0,
+                   "frame": {"x": 56.7, "y": 80.25, "width": 220.0, "height": 160.0},
+                   "content": {"x": 30.5, "y": 60.0, "width": 300.0, "height": 225.0}})
         );
     }
 

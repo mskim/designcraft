@@ -3,8 +3,8 @@
 With `?embed` on its URL, the web app runs as an embedded spread editor: book_write's 지면. A
 host page loads one document into it, with the book's fonts. (Studio mode, book_write's
 디자인수정, opens several documents as tabs and changes styles only: see below.) The person reading it can correct
-text and move or resize labelled frames, which snap to the grid. The editor reports each edit to
-the host, and the host saves it.
+text, move or resize labelled frames, which snap to the grid, and move or scale the picture inside
+an image frame or a picture book page's picture frame. The editor reports each edit to the host, and the host saves it.
 
 The editor reports what changed. It never interprets an edit; that is the host's job.
 
@@ -75,6 +75,9 @@ sending, `JSON.parse` what arrives), not a structured object. A message the edit
 { type: "textEdited", story: "table:7", paragraph: 0, text: "…", cell: { table: 0, row: 1, col: 2 } }
 { type: "frameMoved", label: "image:4", col: 1, width: 3, lines: 8, v: "top" }
 { type: "frameMoved", label: "table:7", col: 2, width: 4, v: "middle" }
+{ type: "contentMoved", label: "image:4", page: 0,
+  frame:   { x: 56.7, y: 80.2, width: 220.0, height: 160.0 },
+  content: { x: 30.1, y: 60.0, width: 300.0, height: 225.0 } }
 { type: "formulaSelected", label: "math:3:0:1", rect: { x: 120, y: 64.5, width: 48, height: 30 } }
 { type: "unusedKey", key: "ArrowRight" }               // an arrow with nothing to move
 { type: "spreads", count: 13 }                         // text reflowed onto a new page, or back
@@ -98,6 +101,40 @@ sending, `JSON.parse` what arrives), not a structured object. A message the edit
 - `frameMoved` for a speech bubble (label `bubble:…`): `{label, page, rect: {x, y, width, height}}`
   in points, in the coordinates of the 0-based page the bubble was on before the move; not snapped
   to the grid (no `col`/`width`/`v`).
+- **`contentMoved`** is sent when the picture inside an image frame (label `image:…`) or a
+  picture book page's picture frame (label `picture:…`, below) moved or was scaled and the frame
+  itself didn't: by the content grabber (the circle in the frame's
+  middle) or the handles of the content it selects, by an arrow on the selected content, or by
+  Object › Fitting (Fill Frame Proportionally, Fit Content Proportionally, Fit Content to Frame,
+  Center Content, by their shortcuts: there's no menu; Fit Frame to Content is refused). It
+  comes when the drag ends, as `frameMoved` does, and nothing is snapped. `page` is the frame's
+  0-based page; `frame` is the frame's bounds and `content` the whole placed picture's,
+  including the part the frame crops away, both `{x, y, width, height}` in points in that
+  page's coordinates (as a bubble's `rect`). The editor converts nothing: the host derives the
+  zoom and the offset from the two rects. The picture may be scaled unevenly (Fit Content to
+  Frame, or the content handles); `content` is what's there, and the host normalises it. It
+  may not be rotated, sheared or flipped: that is `rejected` (`"change"`).
+  A frame that moved or was resized in the same change is reported only as `frameMoved`, even
+  when its picture changed with it (a frame resized with its content, or one that refits its
+  picture as it resizes); the host lays the picture out again as after any `frameMoved`. Undo
+  is a change like any other: undoing a content move sends `contentMoved` with the rects as
+  they are again. A `textEdited` still pending for the paragraph being typed in is sent first.
+  Only image and picture frames: a picture moved inside any other frame (a table's, a lead
+  box's, a bubble, an unlabelled one) is `rejected` as before.
+- **Picture book pages (`picture:…`).** designcraft_rb labels a picture book page's (or a
+  pastedown's) full-page picture frame `picture:<n>`. The frame stays where the page puts it:
+  it is never moved or resized, and never sends `frameMoved` (a move or resize that reaches it
+  anyway, e.g. with the frame selected by a Shift-click, is undone as `rejected` `"change"`;
+  an arrow with only the frame selected is an `unusedKey`). Its picture moves and scales as an
+  image frame's does, and comes back as `contentMoved` with the `picture:<n>` label, the same
+  shape. A press on the picture with the selection tool selects its content first
+  (`DesignApp::embed_press`), so a drag anywhere on it moves the picture, not the frame. A
+  speech bubble over the picture keeps the press: on something in front of the picture (a
+  bubble), a selected picture's content is deselected before the tool sees the press, so the
+  picture's content grabber (in the page's middle) and its handles don't take it, and the
+  bubble moves as before. A press where there's nothing (past the page) leaves the selection
+  alone, so the picture's handles there still scale it. A locked item in front of the picture
+  still takes the press, as before.
 - **`formulaSelected`** is sent on a primary press, with either tool, on a typeset formula: an
   inline anchored object whose label starts with `math:` (designcraft_rb's labels). `label` is
   that label. `rect` is the formula's box in CSS pixels relative to the embed's viewport (the
@@ -114,15 +151,21 @@ sending, `JSON.parse` what arrives), not a structured object. A message the edit
   can move: `key` is its DOM name (`ArrowLeft`, `ArrowRight`, `ArrowUp`, `ArrowDown`), and each
   repeat of a held key is sent too. An arrow can move the caret or selection under the type tool
   (even where it can't go further), and, under the selection tool, a selected frame that isn't
-  locked: a labelled one, which comes back as `frameMoved`. Anything else is sent: nothing
-  selected, the type tool with no caret, only locked frames selected (a click on body text
-  selects its frame, locked), and an image's content selected. The key then does nothing in the
-  editor. It isn't sent while a menu or dialog is open, or with no document loaded.
+  locked: a labelled one but a picture book's `picture:` frame, which comes back as
+  `frameMoved`; or, with an image or picture frame's content selected (by its content grabber,
+  or a press on a picture book's picture), the picture, 1 pt inside the frame, which comes back
+  as `contentMoved`. Anything else is sent: nothing selected, the type tool with no caret, only
+  locked frames or a `picture:` frame selected (a click on body text selects its frame,
+  locked), and content selected in any frame but an image's or picture's. The key then does nothing in the editor. It isn't sent while a
+  menu or dialog is open, or with no document loaded.
 - **`tool`** comes for any change, including one the host asked for with `setTool`, the V and
   T keys, and a double-click into text.
 - **`rejected`** reasons: `"paragraphs"` (a paragraph was added or removed, e.g. Return or a
   delete across paragraphs), `"story"` (text changed in a story the host doesn't know),
-  `"change"` (anything other than text and moving labelled frames).
+  `"change"` (anything other than text, moving labelled frames and moving or scaling the
+  picture inside an image or picture frame: e.g. a frame or its picture rotated, sheared or
+  flipped, a `picture:` frame moved or resized, or a picture moved inside a table's, lead box's
+  or unlabelled frame).
 - **`error`**: a font or the document couldn't be fetched (`<url>: HTTP 404`), or the document
   didn't open. A failed font fails the whole `load`.
 
@@ -272,10 +315,13 @@ can write back to the source are allowed:
   Anything else (including the V/T keys reaching another tool) falls back to selection.
 - **Text only.** The type tool types and deletes characters. Formatting, styles, swatches,
   fonts, tables, threading, cut, paste, save, export and the rest are refused (`DENIED` in
-  `embed.rs`).
+  `embed.rs`). Object › Fitting (`object.fit`) is the exception, but for Fit Frame to Content.
 - **Unlabelled frames are locked.** Every item without a movable label (`image:<n>`,
-  `lead:<n>`, `table:<n>`) is locked on load. Labelled ones can be moved and resized, not
-  rotated, sheared, flipped or re-cropped.
+  `lead:<n>`, `table:<n>`, `bubble:…`, `picture:<n>`) is locked on load. Labelled ones can be
+  moved and resized, not rotated, sheared, flipped or re-cropped; but an image or picture
+  frame's picture can be moved and scaled inside the unmoved frame (`contentMoved`), as long as
+  it is only scaled and moved. A `picture:` frame is left unlocked only so its picture can
+  move (a locked frame's content can't be grabbed): the frame itself never moves.
 - **Dropped files are ignored.** The editor shows only the host's document.
 
 ### How it's enforced
@@ -286,7 +332,8 @@ can write back to the source are allowed:
   (`Session::execute_trusted`).
 - **A backstop.** After every frame, `embed_poll` compares the document with the last one it
   saw. Anything other than text in a known story without a paragraph added or removed, a
-  labelled frame moved, or reflow, is undone and reported as `rejected`.
+  labelled frame but a `picture:` one moved, an image or picture frame's picture moved or
+  scaled (no rotation, shear or flip), or reflow, is undone and reported as `rejected`.
 - **Reflow is allowed.** Smart Text Reflow may add or remove pages and the main story's frames
   as text grows or shrinks; the new frames are locked, and `spreads` reports the new count.
 - **One undo step.** The snap after a drop, and the lock on reflowed frames, fold into the

@@ -202,6 +202,12 @@ impl Session {
         self.with_ctx(view, |_, cx| designcraft_tools::select::grabbers(cx, hover).into_iter().map(|(_, c)| c).collect()).unwrap_or_default()
     }
 
+    /// The item the Selection tool's press at canvas point `p` lands on, as it picks it: the
+    /// frontmost under `p` (locked ones too), a group rather than what's inside it.
+    pub fn hit_top_level(&mut self, p: designcraft_geom::Point, view: ViewInfo) -> Option<designcraft_doc::ItemId> {
+        self.with_ctx(view, |_, cx| cx.hit(p).map(|(_, id)| cx.doc.top_level_of(id).unwrap_or(id))).flatten()
+    }
+
     pub fn tool_busy(&self) -> bool {
         self.tool.busy()
     }

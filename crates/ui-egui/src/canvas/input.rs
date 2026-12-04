@@ -405,6 +405,10 @@ pub(super) fn handle_input(app: &mut DesignApp, ui: &mut egui::Ui, resp: &egui::
     }
     ui.data_mut(|d| d.insert_temp(formula_id, formula_press));
     for e in events {
+        // 교정/교열: a press on a picture book's picture takes its content, not the frame.
+        if e.kind == PointerKind::Down {
+            app.embed_press(e.pos, vi);
+        }
         if let Err(err) = app.session.pointer(&e, vi) {
             app.status(err.to_string());
         }

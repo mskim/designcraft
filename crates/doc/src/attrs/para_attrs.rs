@@ -29,6 +29,10 @@ attr_set! {
         drop_cap_align_left: bool = true,
         /// Scale for Descenders (kept and round-tripped; doesn't change the layout).
         drop_cap_scale_descenders: bool = false,
+        /// Space between the drop cap and the lines beside it, in points, past the end of its
+        /// advance (negative values count as 0). InDesign has no such setting (there it's kerning
+        /// after the cap), so IDML leaves it out.
+        drop_cap_gap: f64 = 0.0,
         /// Nested styles, in order from the paragraph start.
         nested_styles: Vec<NestedStyle> = Vec::new(),
         /// GREP styles: a character style for every match of a pattern (applied after nested).

@@ -1216,7 +1216,8 @@ fn apply_nested_line_styles(input: NestedLineStyleInput<'_, '_, '_>) {
         for _ in 0..3 {
             // The same drop cap, spacing, hyphenation and breaker as the layout below.
             let mut gl = sp.glyphs.clone();
-            let dc = split_drop_cap(db, &mut gl, drop_end, pp.drop_cap_lines, base_leading, base_cap, drop_grid, drop_align, drop_tabs);
+            let dc = split_drop_cap(db, &mut gl, drop_end, pp.drop_cap_lines, base_leading, base_cap, drop_grid, drop_align, drop_tabs)
+                .map(|dc| dc.with_gap(pp.drop_cap_gap));
             let width = |j: usize| {
                 let ind = match &dc {
                     Some(dc) if j < dc.lines => dc.indent(),
@@ -2405,7 +2406,8 @@ fn shape_paragraph(input: ParagraphShapeInput<'_, '_>) -> ShapedParagraph {
         drop_grid,
         drop_align,
         (&pp.tabs[..], drop_tab_indent),
-    );
+    )
+    .map(|dc| dc.with_gap(pp.drop_cap_gap));
     // List labels take the default super/subscript settings.
     let label_env = shape::TypeEnv { adv: Default::default(), ..env };
     let list_label = match pp.list_type {
@@ -5233,6 +5235,9 @@ struct DropCap {
     drop: f64,
     /// Its cap height as set (how far its top sits above its baseline).
     cap: f64,
+    /// Space between it and the lines beside it, past its advance (the paragraph's
+    /// `drop_cap_gap`, never negative).
+    gap: f64,
 }
 
 /// Take the drop cap (the glyphs before byte `end`) off the front of a paragraph's glyphs and scale
@@ -5335,7 +5340,7 @@ fn split_drop_cap(
     let width = dc.iter().map(|g| g.adv).sum();
     dc.append(&mut after);
     let cap = dc.iter().map(|g| g.cap).fold(0.0, f64::max);
-    Some(DropCap { glyphs: dc, end, lines, width, drop, lsb, cap })
+    Some(DropCap { glyphs: dc, end, lines, width, drop, lsb, cap, gap: 0.0 })
 }
 
 /// How far `glyphs`' ink reaches above and below the baseline, in points (the highest top and the
@@ -5353,9 +5358,15 @@ fn ink_extent<'g>(db: &ScopedFonts<'_>, glyphs: impl IntoIterator<Item = &'g Gly
 }
 
 impl DropCap {
-    /// How far the lines beside it are indented: to the end of its advance.
+    /// How far the lines beside it are indented: to the end of its advance, and its gap past that.
     fn indent(&self) -> f64 {
-        self.width - self.lsb
+        self.width - self.lsb + self.gap
+    }
+
+    /// With the paragraph's gap between it and the lines beside it.
+    fn with_gap(mut self, gap: f64) -> Self {
+        self.gap = if gap.is_finite() { gap.max(0.0) } else { 0.0 };
+        self
     }
 }
 

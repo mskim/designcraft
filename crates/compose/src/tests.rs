@@ -4230,6 +4230,46 @@ fn drop_cap_spans_lines_and_indents_them() {
     assert_eq!(lines[0].range.start, 0);
 }
 
+/// The gap moves the lines beside the drop cap away from it, and only those; the cap stays put.
+#[test]
+fn drop_cap_gap_spaces_the_lines_beside_it() {
+    let text = [LOREM; 2].join(" ");
+    let (d, sid, _) = drop_doc(&text, drop_cap(3, 1));
+    let plain = compose_story(&d, sid, &ComposeOptions::default());
+    let (d, sid, _) = drop_doc(&text, ParaAttrs { drop_cap_gap: Some(6.0), ..drop_cap(3, 1) });
+    let gapped = compose_story(&d, sid, &ComposeOptions::default());
+    let (a, b) = (all_lines(&plain), all_lines(&gapped));
+    assert!((a[0].glyphs[0].x - b[0].glyphs[0].x).abs() < 1e-6);
+    for k in 0..3 {
+        assert!((text_x(b[k], 1) - text_x(a[k], 1) - 6.0).abs() < 1e-6, "line {k}: {} vs {}", text_x(b[k], 1), text_x(a[k], 1));
+        assert!(b[k].end_x <= b[k].x1 + 0.5);
+    }
+    assert!(text_x(b[3], 1) < 0.5);
+
+    // A negative gap is none.
+    let (d, sid, _) = drop_doc(&text, ParaAttrs { drop_cap_gap: Some(-4.0), ..drop_cap(3, 1) });
+    let negative = compose_story(&d, sid, &ComposeOptions::default());
+    assert!((text_x(all_lines(&negative)[0], 1) - text_x(a[0], 1)).abs() < 1e-6);
+}
+
+/// Right to left, the gap is on the cap's left, where the lines beside it end.
+#[test]
+fn drop_cap_gap_in_right_to_left_paragraphs() {
+    let para = ParaAttrs {
+        direction: Some(designcraft_doc::TextDirection::RightToLeft),
+        align: Some(Align::Right),
+        drop_cap_gap: Some(6.0),
+        ..drop_cap(2, 1)
+    };
+    let (d, sid, _) = drop_doc(LOREM, para);
+    let cs = compose_story(&d, sid, &ComposeOptions::default());
+    let lines = all_lines(&cs);
+    let dc = lines[0].glyphs.iter().find(|g| g.byte == 0).unwrap();
+    for l in &lines[..2] {
+        assert!(l.glyphs.iter().filter(|g| g.byte > 0 && g.visible).all(|g| g.x + g.adv <= dc.x - 6.0 + 0.5));
+    }
+}
+
 /// Ink top and bottom of a placed glyph on a line at `baseline`, y-down.
 fn ink_of(g: &PlacedGlyph, baseline: f64) -> (f64, f64) {
     let ink = designcraft_geom::Shape::bounding_box(&*FontDb::global().outline(&g.face, g.gid));

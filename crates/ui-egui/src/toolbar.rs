@@ -97,10 +97,13 @@ pub fn show(app: &mut DesignApp, ui: &mut egui::Ui) {
                                 let shown = g.iter().find(|tl| tl.id == current).unwrap_or(&g[0]);
                                 let active = g.iter().any(|tl| tl.id == current);
                                 let name = crate::i18n::tr(&app.ui.language, shown.label);
-                                let tip = match crate::menus::tool_shortcut_label(app, shown.id) {
-                                    Some(s) => format!("{name} ({s})"),
-                                    None => name.to_string(),
-                                };
+                                // An embed's host may word the hover text itself (`toolTips`).
+                                let tip =
+                                    match (app.embed.as_ref().and_then(|e| e.tool_tip(shown.id)), crate::menus::tool_shortcut_label(app, shown.id)) {
+                                        (Some(host), _) => host.to_string(),
+                                        (None, Some(s)) => format!("{name} ({s})"),
+                                        (None, None) => name.to_string(),
+                                    };
                                 let resp = tool_button(ui, shown.icon, active, &tip);
                                 if g.len() > 1 {
                                     // Flyout triangle.

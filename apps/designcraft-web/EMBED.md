@@ -47,7 +47,8 @@ sending, `JSON.parse` what arrives), not a structured object. A message the edit
           firstPageTop: 180.0 },                       // optional: on page 1, "top" is below the heading
   frames: { "lead:6": { v: "line" }, "table:7": { v: "top" }, "image:4": {} },
                                                        // each movable frame's v as the source has it
-  tools: true }                                        // default true; false: no tools panel
+  tools: true,                                         // default true; false: no tools panel
+  toolTips: { selection: "선택 (V)", type: "글자 (T)" } } // optional: the tools' hover text
 { type: "showSpread", spread: 3 }
 { type: "setTool", tool: "type" }                      // "type" | "selection"
 ```
@@ -55,7 +56,8 @@ sending, `JSON.parse` what arrives), not a structured object. A message the edit
 - `load` closes any open document, fetches the fonts and then the document, and opens it. A
   `load` sent while another is still fetching replaces it.
 - `grid` is optional, but without it a dropped frame isn't snapped and no `frameMoved` is sent
-  (a speech bubble sends its own `frameMoved` either way: it isn't snapped to a grid).
+  (a speech bubble or a `place:` box sends its own `frameMoved` either way: it isn't snapped to a
+  grid).
   All four of `columns`, `rows`, `lineHeight` and `textAreas` must be there, or the grid is
   dropped.
 - `frames[label].v == "line"` lets a lead box or table snap back to the line it sat at.
@@ -64,6 +66,11 @@ sending, `JSON.parse` what arrives), not a structured object. A message the edit
   holding only the selection tool (V) and the type tool (T), one column, the current one
   highlighted. A click on one is the same as `setTool` (a `tool` message follows). `false`
   leaves the pages alone, for a host that draws its own buttons and sends `setTool`.
+- `toolTips` (optional, in either mode) words the tools panel's hover text: each key is a tool's
+  id as `setTool` and `tool` name it (`selection`, `type`; in studio `selection`, `hand`,
+  `zoom`), each value the text shown, as is, in place of the editor's own (its English name
+  and shortcut, e.g. "Selection Tool (V)"; add the shortcut yourself if you want it). A tool not
+  named keeps the editor's own; an unknown key, or a value that isn't a string, is ignored.
 
 ### Editor → host
 
@@ -101,6 +108,21 @@ sending, `JSON.parse` what arrives), not a structured object. A message the edit
 - `frameMoved` for a speech bubble (label `bubble:…`): `{label, page, rect: {x, y, width, height}}`
   in points, in the coordinates of the 0-based page the bubble was on before the move; not snapped
   to the grid (no `col`/`width`/`v`).
+- `frameMoved` for a `place:` box (below) has the bubble's shape, for a move or a resize alike:
+
+  ```js
+  { type: "frameMoved", label: "place:barcode", page: 0,
+    rect: { x: 320.5, y: 540.0, width: 120.0, height: 80.0 } }
+  ```
+- **`place:` boxes.** designcraft_rb labels the boxes a reader may place on a book cover's back
+  page `place:<name>` (`place:text_0`, `place:image_1`, `place:qrcode`, `place:barcode`): a
+  frame, or a group (the ISBN barcode and its digits) that moves as one, its children locked. It
+  is moved and resized freely, as a bubble is (the selection tool's drag, its handles, the
+  arrows), not snapped, and reported on drop as above; a box dropped on another spread goes back
+  to its own first. Nothing else about it changes: not rotated, sheared, flipped or copied,
+  its picture doesn't move inside it (no `contentMoved`; content moves are `rejected`), and its
+  text isn't a story the host knows (a text edit in it is `rejected` `"story"`). In 교정/교열 it
+  behaves exactly as a bubble; it's also the one thing studio mode lets move (below).
 - **`contentMoved`** is sent when the picture inside an image frame (label `image:…`) or a
   picture book page's picture frame (label `picture:…`, below) moved or was scaled and the frame
   itself didn't: by the content grabber (the circle in the frame's
@@ -186,7 +208,9 @@ over several documents, as tabs, where only paragraph-style definitions may chan
               { name: "표지", url: "/…/cover.designcraft", editable: false }],
   fontUrls: [ … ],                                     // as above
   spread: 0,                                           // in the first document
-  chrome: true }                                       // default true; false: only the pages (below)
+  chrome: true,                                        // default true; false: only the pages (below)
+  tools: false,                                        // without chrome: default false; true: a tools panel
+  toolTips: { hand: "손 (H)" } }                        // optional, as in 교정/교열
 ```
 
 - **`documents`** are opened in order, one tab each, and the first is made active. `url` is
@@ -216,7 +240,8 @@ over several documents, as tabs, where only paragraph-style definitions may chan
   `before` and `after` are the style's stored definition (`paragraph_styles` in `embed.rs`), as
   the host diffs them against the design it rendered.
 - `spread`, `spreads`, `tool`, `rejected` and `error` are sent as in 교정/교열, for the active
-  tab; `textEdited`, `frameMoved`, `formulaSelected` and `unusedKey` are not.
+  tab; `frameMoved` only for a `place:` box (its `rect` shape, above); `textEdited`,
+  `formulaSelected` and `unusedKey` are not.
 - **`paragraphSelected`** (only with `chrome: false`, below) names the paragraph style under a
   click:
 
@@ -239,7 +264,16 @@ over several documents, as tabs, where only paragraph-style definitions may chan
   doesn't mark them modified.
 - **Three tools:** selection, hand and zoom, the only ones the tools panel shows (without the
   fill/stroke proxy). Nothing on the page is typed or drawn, and every item in every document
-  is locked.
+  is locked, but the `place:` boxes.
+- **`place:` boxes move.** A `place:` frame or group (above) is left unlocked, in every
+  document, editable or not (the label is the host's opt-in): the selection tool drags it,
+  its handles resize it, the arrows nudge it, and on drop it's reported as `frameMoved` with its
+  `rect` in the coordinates of its 0-based page, as in 교정/교열. Undo and Redo report it again.
+  `transform.move` and `transform.resize` run for this (`STUDIO_MOVES`), but not as a copy
+  (Alt-drag) or on the content (the content grabber, a resize that scales what's inside); a
+  move or resize of anything else (a locked frame, a `place:` group's child) changes nothing
+  and leaves no undo step, and the backstop undoes one that gets through. A `place:` box
+  rotated, sheared or flipped, or changed any other way, is `rejected` (`"change"`).
 - **Paragraph-style edits only,** through `style.paragraph.edit` with only the allow-listed
   attributes: characters `fontFamily`, `fontStyle`, `size`, `tracking`, `fill`; paragraph
   `align`, `leftIndent`, `rightIndent`, `firstLineIndent` (`STUDIO_CHARS` / `STUDIO_PARA`). No
@@ -250,7 +284,8 @@ over several documents, as tabs, where only paragraph-style definitions may chan
   are refused from the interface; switching tabs works. A document opened any other way is
   treated as not editable.
 - **A backstop**, as in 교정/교열: after every frame, anything else that changed in the active
-  document is undone and reported as `rejected` (`"change"`).
+  document (but a `place:` box's move or resize) is undone and reported as `rejected`
+  (`"change"`).
 - **Fonts not loaded:** changing `fontFamily` to a family the host didn't send in `fontUrls`
   isn't handled yet — the edit is accepted and reported, and the text shows in a fallback face.
   Send every font the studio offers.
@@ -271,8 +306,11 @@ book_write's 디자인수정 shows only the pages and edits the styles in its ow
 - **No style edits:** `style.paragraph.edit` is refused too, directly or as a live preview
   (`studio_bare_command_allowed`), so no `styleChanged` is sent. The host edits the style
   itself, lays the pages out again and sends `load` again.
-- **Three tools,** as in studio: selection, hand and zoom, with no tools panel (V, H and Z).
-  The first document is the one shown (there are no tabs to switch).
+- **Three tools,** as in studio: selection, hand and zoom (V, H and Z). No tools panel unless
+  `load` has `tools: true` (the default here is `false`): then studio's three, alone at the
+  left outside the rulers, one column, without the fill/stroke proxy, as 교정/교열's panel is
+  drawn; a click on one is a `setTool` (a `tool` message follows), and `toolTips` words their
+  hover text. The first document is the one shown (there are no tabs to switch).
 - **Picking a paragraph:** a primary click on the page with the selection tool sends
   `paragraphSelected` with the active document's `name` and the paragraph style of the text
   under the pointer, or `name: null` where there's no text. Every item is locked, so the hit test
@@ -281,6 +319,12 @@ book_write's 디자인수정 shows only the pages and edits the styles in its ow
   else a text frame of the parent page showing there (running heads, folios), then the character
   there → its paragraph (in a table cell or footnote when it's in one) → its style. The click
   changes nothing: not the document, not the selection.
+- **A `place:` box** takes the selection tool's press as the tool does anywhere: a drag on it
+  moves it (or a handle resizes it) and sends only `frameMoved` on the drop, no
+  `paragraphSelected`. A click on it (press and release without a drag) selects it, so its
+  handles show, and still sends `paragraphSelected` for the text under the pointer, as a click
+  anywhere else does (in a `place:text_…` box, its own paragraph's style). The host may ignore
+  that one when it knows the box.
 
 ## Fonts
 
@@ -317,8 +361,8 @@ can write back to the source are allowed:
   fonts, tables, threading, cut, paste, save, export and the rest are refused (`DENIED` in
   `embed.rs`). Object › Fitting (`object.fit`) is the exception, but for Fit Frame to Content.
 - **Unlabelled frames are locked.** Every item without a movable label (`image:<n>`,
-  `lead:<n>`, `table:<n>`, `bubble:…`, `picture:<n>`) is locked on load. Labelled ones can be
-  moved and resized, not rotated, sheared, flipped or re-cropped; but an image or picture
+  `lead:<n>`, `table:<n>`, `bubble:…`, `place:…`, `picture:<n>`) is locked on load. Labelled
+  ones can be moved and resized, not rotated, sheared, flipped or re-cropped; but an image or picture
   frame's picture can be moved and scaled inside the unmoved frame (`contentMoved`), as long as
   it is only scaled and moved. A `picture:` frame is left unlocked only so its picture can
   move (a locked frame's content can't be grabbed): the frame itself never moves.

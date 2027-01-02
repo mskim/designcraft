@@ -289,8 +289,9 @@ impl DesignApp {
 
     /// Studio mode's change tracker: in the active document (against its own last look, so a tab
     /// switch compares nothing across documents), a paragraph style whose definition changed is
-    /// reported against its loaded definition; anything else — or any change in a document that
-    /// isn't editable — is undone.
+    /// reported against its loaded definition, and a `place:` box moved or resized as a
+    /// `frameMoved` with its rect (in any document, editable or not: the host opted in by the
+    /// label); anything else — or a style change in a document that isn't editable — is undone.
     pub(crate) fn studio_poll(&mut self) -> Vec<embed::EmbedEvent> {
         use embed::EmbedEvent as E;
         let mut events = self.embed.as_mut().map(|e| std::mem::take(&mut e.outbox)).unwrap_or_default();
@@ -311,6 +312,11 @@ impl DesignApp {
         if !Arc::ptr_eq(&cur, &last) {
             let restyled = last.styles.paragraph != cur.styles.paragraph;
             match embed::studio_change(&last, &cur) {
+                Ok(added) if added.is_empty() && embed::same_document(&last, &cur) => {
+                    // An edit that changed nothing (a drag of locked frames, which the move
+                    // commands studio allows skip): no undo step, no modified tab.
+                    self.embed_revert(&last);
+                }
                 Ok(added) if sd.editable || !restyled => {
                     self.embed_lock_ids(&added);
                     let (was, now) = (embed::paragraph_styles(&last), embed::paragraph_styles(&cur));
@@ -322,6 +328,10 @@ impl DesignApp {
                             before: sd.loaded.get(name).cloned().unwrap_or(Value::Null),
                             after: now.get(name).cloned().unwrap_or(Value::Null),
                         });
+                    }
+                    // A `place:` box moved or resized (the only items studio leaves unlocked).
+                    for m in embed::frame_moves(&last, &cur).into_iter().filter(|m| m.kind == embed::Kind::Place) {
+                        events.extend(self.embed_free(&m));
                     }
                 }
                 _ => {
@@ -364,16 +374,19 @@ impl DesignApp {
         }
     }
 
-    /// Locks every item without a movable label (labelled ones stay unlocked; studio: every item), keeping the
-    /// selection and the caret (`object.lock` deselects).
+    /// Locks every item without a movable label (labelled ones stay unlocked; studio: every item
+    /// but a `place:` one), keeping the selection and the caret (`object.lock` deselects). A
+    /// labelled group's children are locked all the same: the group moves as one.
     pub(crate) fn embed_lock(&mut self) {
         let Some(st) = self.session.active() else { return };
-        let all = self.embed.as_ref().is_some_and(embed::Embed::studio);
+        let studio = self.embed.as_ref().is_some_and(embed::Embed::studio);
         let mut lock = Vec::new();
         for spread in &st.doc.spreads {
             for item in &spread.items {
                 item.walk(&mut |i| {
-                    if all || embed::Kind::of(&i.label).is_none() {
+                    let kind = embed::Kind::of(&i.label);
+                    let locks = if studio { kind != Some(embed::Kind::Place) } else { kind.is_none() };
+                    if locks {
                         lock.push(i.id);
                     }
                 });
@@ -478,7 +491,7 @@ impl DesignApp {
                     }
                     self.embed_lock_ids(&added);
                     for m in embed::frame_moves(&last, &cur) {
-                        events.extend(if m.kind == embed::Kind::Bubble { self.embed_free(&m) } else { self.embed_snap(&m) });
+                        events.extend(if m.kind.free() { self.embed_free(&m) } else { self.embed_snap(&m) });
                     }
                     let moved = embed::content_moves(&last, &cur);
                     if !moved.is_empty() {
@@ -563,15 +576,15 @@ impl DesignApp {
         Some(embed::EmbedEvent::FrameMoved { label: m.label.clone(), placement })
     }
 
-    /// A dropped bubble stays where it was dropped (back onto its own spread, if it left it) and
-    /// says where that is, in the coordinates of the page it was on.
+    /// A dropped bubble or `place:` box stays where it was dropped (back onto its own spread, if it
+    /// left it) and says where that is, in the coordinates of the page it was on.
     pub(crate) fn embed_free(&mut self, m: &embed::FrameMove) -> Option<embed::EmbedEvent> {
         if self.session.active()?.doc.find(m.id).map(|l| l.spread) != Some(m.spread) {
             let to = serde_json::to_value(m.spread).ok()?;
             self.embed_trusted("transform.move", json!({"ids": [m.id.0], "dx": 0, "dy": 0, "toSpread": to}));
         }
         let b = self.session.active()?.doc.item(m.id)?.bounds();
-        Some(embed::EmbedEvent::BubbleMoved { label: m.label.clone(), page: m.page, rect: [b.x0 - m.page_x, b.y0, b.width(), b.height()] })
+        Some(embed::EmbedEvent::FreeMoved { label: m.label.clone(), page: m.page, rect: [b.x0 - m.page_x, b.y0, b.width(), b.height()] })
     }
 
     /// Puts the tool back to the selection tool when something switched it to one an embed doesn't allow.

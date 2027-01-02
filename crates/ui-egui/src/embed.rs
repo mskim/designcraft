@@ -114,6 +114,13 @@ pub const STUDIO_PARA: &[&str] = &["align", "leftIndent", "rightIndent", "firstL
 /// are refused in `DesignApp::run`).
 pub const STUDIO_ALLOWED: &[&str] = &["file.activate", "file.openBytes", "file.close"];
 
+/// The edits studio mode allows although they're undoable: moving and resizing the frames (the
+/// selection tool's drag, its handles, the arrows), for the `place:` items, the only ones it
+/// leaves unlocked ([`Kind::Place`]). Not a copy (Alt-drag), nor the content (the content
+/// grabber, or a resize that scales what's inside); the backstop (`studio_change`) undoes a move
+/// of anything but a `place:` item.
+pub const STUDIO_MOVES: &[&str] = &["transform.move", "transform.resize"];
+
 /// The commands (ids, or prefixes ending in `.`) studio refuses although they leave the document's
 /// undo history alone: opening, closing, creating, saving, exporting, packaging and printing
 /// documents, books and libraries; the app's own state (preferences, colour settings, font
@@ -181,7 +188,7 @@ fn studio_refused(id: &str) -> bool {
 /// Studio mode's command filter: every engine command that leaves the undo history alone (view,
 /// navigation, selection, queries such as `font.list` and the style lists, undo and redo) but
 /// [`STUDIO_REFUSED`]'s, plus `style.paragraph.edit` that only changes allow-listed attributes
-/// (directly, or as a live preview). App-level ids (not engine commands) go on as in 교정/교열,
+/// (directly, or as a live preview) and [`STUDIO_MOVES`]' frame moves. App-level ids (not engine commands) go on as in 교정/교열,
 /// after `studio_ui_command_allowed`.
 pub fn studio_command_allowed(id: &str, params: &Value) -> bool {
     if id == "style.paragraph.edit" {
@@ -189,6 +196,10 @@ pub fn studio_command_allowed(id: &str, params: &Value) -> bool {
     }
     if STUDIO_ALLOWED.contains(&id) {
         return true;
+    }
+    if STUDIO_MOVES.contains(&id) {
+        let on = |k: &str| params.get(k).and_then(Value::as_bool).unwrap_or(false);
+        return !on("copy") && !on("content");
     }
     if studio_refused(id) {
         return false;
@@ -288,13 +299,27 @@ pub struct EmbedConfig {
     /// Studio mode: the full interface (true, the default), or only the pages (false: 교정/교열's
     /// hidden chrome, no style edits, a click reports the paragraph style under it).
     pub chrome: bool,
-    /// 교정/교열: the tools panel (true, the default), holding only [`TOOLS`], or none (false).
+    /// Without chrome (교정/교열, or a studio with `chrome: false`): the tools panel, holding only
+    /// the tools the embed allows ([`TOOLS`], or [`STUDIO_TOOLS`]), or none (false). `load`'s
+    /// default is true in 교정/교열 and false in the studio; here, true. A studio with its chrome
+    /// has the chrome's own panel either way.
     pub tools: bool,
+    /// The host's hover text for the tools panel's buttons, by tool id (`selection`, `type`,
+    /// `hand`, `zoom`), in place of the editor's own. A tool not named keeps its own.
+    pub tool_tips: BTreeMap<String, String>,
 }
 
 impl Default for EmbedConfig {
     fn default() -> Self {
-        Self { mode: EmbedMode::default(), grid: None, frames: BTreeMap::new(), documents: Vec::new(), chrome: true, tools: true }
+        Self {
+            mode: EmbedMode::default(),
+            grid: None,
+            frames: BTreeMap::new(),
+            documents: Vec::new(),
+            chrome: true,
+            tools: true,
+            tool_tips: BTreeMap::new(),
+        }
     }
 }
 
@@ -333,9 +358,15 @@ impl Embed {
         !self.studio() || !self.config.chrome
     }
 
-    /// 교정/교열 with its tools panel: the panel is drawn without the rest of the chrome.
+    /// An embed without chrome (교정/교열, or a studio with `chrome: false`) with its tools panel:
+    /// the panel is drawn without the rest of the chrome.
     pub fn tools_alone(&self) -> bool {
-        self.proofread() && self.config.tools
+        self.chromeless() && self.config.tools
+    }
+
+    /// The tools panel's hover text for tool `id`: the host's (`toolTips`), if it sent one.
+    pub fn tool_tip(&self, id: &str) -> Option<&str> {
+        self.config.tool_tips.get(id).map(String::as_str)
     }
 
     /// The tools this embed may select: [`tool_allowed`], or studio's [`studio_tool_allowed`].
@@ -431,6 +462,11 @@ pub enum Kind {
     Table,
     /// A picture book's speech bubble: a group (its shape and its text frame) moved freely, not on the grid.
     Bubble,
+    /// A box the host lets the reader place (designcraft_rb's book cover back page: `place:text_0`,
+    /// `place:image_1`, `place:qrcode`, `place:barcode`): a frame or a group moved and resized
+    /// freely, as a bubble is, and the one kind studio mode leaves unlocked. Its text isn't a
+    /// story the host knows, and its picture doesn't move inside it.
+    Place,
     /// A picture book page's (or pastedown's) full-page picture: the frame stays where it is,
     /// the picture in it moves and scales (`contentMoved`), as an image's does.
     Picture,
@@ -443,9 +479,16 @@ impl Kind {
             "lead" => Some(Self::Lead),
             "table" => Some(Self::Table),
             "bubble" => Some(Self::Bubble),
+            "place" => Some(Self::Place),
             "picture" => Some(Self::Picture),
             _ => None,
         }
+    }
+
+    /// Whether a frame of this kind is dropped where it's let go, not snapped to the grid, and
+    /// reported with its rect ([`EmbedEvent::FreeMoved`]): a bubble or a `place:` box.
+    pub fn free(self) -> bool {
+        matches!(self, Self::Bubble | Self::Place)
     }
 }
 
@@ -715,9 +758,35 @@ fn bare(i: &Item, resized: Option<&Item>) -> Item {
     b
 }
 
+/// Whether `o` → `i` is a `place:` item ([`Kind::Place`]) moved or resized, as studio allows:
+/// its label kept, not rotated, sheared or flipped, and nothing else about it changed but its
+/// geometry (a frame's path, text wrap path and gradient vectors, which a resize reshapes; a
+/// group's transform) and, when it moved or resized, its picture's place in it (a frame that
+/// refits its picture as it resizes). A group's children are compared on their own: a group
+/// moves and resizes by its transform alone, so they stay as they were.
+fn placed(o: &Item, i: &Item) -> bool {
+    if o.label != i.label || Kind::of(&i.label) != Some(Kind::Place) {
+        return false;
+    }
+    if orientation(o).iter().zip(orientation(i)).any(|(a, b)| (a - b).abs() > 1e-6) {
+        return false;
+    }
+    let mut g = bare(i, Some(o));
+    g.wrap.path = o.wrap.path.clone();
+    g.fill.gradient_vector = o.fill.gradient_vector;
+    g.stroke.gradient_vector = o.stroke.gradient_vector;
+    if !same_rect(o.bounds(), i.bounds())
+        && let (Content::Graphic(n), Content::Graphic(was)) = (&mut g.content, &o.content)
+    {
+        n.xf = was.xf;
+    }
+    g == bare(o, None)
+}
+
 /// Studio mode's backstop: whether `cur` differs from `last` only as a paragraph-style edit
-/// leaves it. Allowed: the paragraph styles; text frames resized when those changed (auto-size);
-/// Smart Text Reflow's pages and frames of the primary story; stories' frame lists and revisions.
+/// leaves it, or a `place:` item's move or resize ([`placed`]). Allowed: the paragraph styles;
+/// text frames resized when those changed (auto-size); `place:` items moved or resized; Smart
+/// Text Reflow's pages and frames of the primary story; stories' frame lists and revisions.
 /// Ok holds the frames reflow added (to lock); Err(()) is any other change — items, stories'
 /// text or formatting, swatches, other styles, settings, anything else in the document (but the
 /// id counter and the modification time).
@@ -764,7 +833,7 @@ pub fn studio_change(last: &Document, cur: &Document) -> Result<Vec<ItemId>, ()>
             }
             return Err(());
         };
-        if o == i {
+        if o == i || placed(o, i) {
             continue;
         }
         let resized = (restyled && o.text_frame().is_some() && i.text_frame().is_some()).then_some(*o);
@@ -780,6 +849,14 @@ pub fn studio_change(last: &Document, cur: &Document) -> Result<Vec<ItemId>, ()>
         return Err(());
     }
     Ok(added)
+}
+
+/// Whether two versions of a document are the same but for the modification time: an edit that
+/// changed nothing (a move of locked frames).
+pub fn same_document(last: &Document, cur: &Document) -> bool {
+    let mut probe = last.clone();
+    probe.modified = cur.modified;
+    probe == *cur
 }
 
 /// A labelled frame that moved: where it was and where it is (spread coordinates), and the page
@@ -859,10 +936,11 @@ pub enum EmbedEvent {
         label: String,
         placement: Placement,
     },
-    /// A speech bubble (a `bubble:` group) dropped freely: its label, the 0-based page it was on
-    /// before the move, and its bounds now as `[x, y, width, height]` in points, in that page's
-    /// coordinates (x past the page's width when it sits on the facing page). Not snapped.
-    BubbleMoved {
+    /// A frame moved or resized freely (a `bubble:` speech bubble, a `place:` box; [`Kind::free`])
+    /// and dropped: its label, the 0-based page it was on before the move, and its bounds now as
+    /// `[x, y, width, height]` in points, in that page's coordinates (x past the page's width when
+    /// it sits on the facing page). Not snapped. The host sees it as a `frameMoved` with a `rect`.
+    FreeMoved {
         label: String,
         page: usize,
         rect: [f64; 4],
@@ -1026,8 +1104,8 @@ mod tests {
             "text.placeCaret",
             "edit.paste",
             "edit.cut",
-            "transform.move",
-            "transform.resize",
+            "transform.rotate",
+            "transform.scale",
             "story.setText",
             "find.change",
             "changes.accept",
@@ -1092,7 +1170,7 @@ mod tests {
             let expected = if c.id == "style.paragraph.edit" {
                 false // with no attributes named: see the allow-list test
             } else {
-                STUDIO_ALLOWED.contains(&c.id) || (!c.undoable && !studio_refused(c.id) && c.id != "edit.preview")
+                STUDIO_ALLOWED.contains(&c.id) || STUDIO_MOVES.contains(&c.id) || (!c.undoable && !studio_refused(c.id) && c.id != "edit.preview")
             };
             if c.id != "style.paragraph.edit" {
                 assert_eq!(studio_command_allowed(c.id, &none), expected, "{}", c.id);
@@ -1108,7 +1186,9 @@ mod tests {
         assert!(preview("style.paragraph.edit", json!({"name": "Body", "chars": {"size": 12}})));
         assert!(!preview("style.paragraph.edit", json!({"name": "Body", "chars": {"leading": 18}})));
         assert!(!preview("style.paragraph.edit", json!({"name": "Body", "rename": "X"})));
-        assert!(!preview("transform.move", json!({"dx": 10})));
+        assert!(preview("transform.move", json!({"dx": 10})), "a place: box's drag");
+        assert!(!preview("transform.move", json!({"dx": 10, "content": true})));
+        assert!(!preview("transform.rotate", json!({"angle": 10})));
         assert!(!preview("text.insert", json!({"text": "x"})));
         assert!(!preview("edit.preview", json!({"command": "font.list"})));
         assert!(!preview("", json!({})));
@@ -1213,6 +1293,18 @@ mod tests {
     }
 
     #[test]
+    fn place_labels_are_a_free_frame_kind_without_a_story_or_moving_content() {
+        for label in ["place:barcode", "place:qrcode", "place:text_0", "place:image_1"] {
+            assert_eq!(Kind::of(label), Some(Kind::Place), "{label}");
+            assert_eq!(story_name(label), None, "{label}: no text edits through it");
+            assert!(!content_movable(label), "{label}");
+        }
+        assert_eq!(Kind::of("place"), None);
+        assert!(Kind::Place.free() && Kind::Bubble.free());
+        assert!(!Kind::Image.free() && !Kind::Lead.free() && !Kind::Table.free() && !Kind::Picture.free());
+    }
+
+    #[test]
     fn bubble_labels_are_a_frame_kind() {
         assert_eq!(Kind::of("bubble:7.0"), Some(Kind::Bubble));
         assert_eq!(Kind::of("bubble"), None);
@@ -1297,9 +1389,34 @@ mod tests {
         let embed = |config: EmbedConfig| Embed { config, ..Default::default() };
         assert!(embed(EmbedConfig::default()).tools_alone());
         assert!(!embed(EmbedConfig { tools: false, ..Default::default() }).tools_alone());
-        // The studio's tools panel is its chrome's (none without it).
+        // With its chrome, the studio's tools panel is the chrome's; without, the host asks for it.
         assert!(!embed(EmbedConfig { mode: EmbedMode::Studio, ..Default::default() }).tools_alone());
-        assert!(!embed(EmbedConfig { mode: EmbedMode::Studio, chrome: false, ..Default::default() }).tools_alone());
+        assert!(!embed(EmbedConfig { mode: EmbedMode::Studio, chrome: false, tools: false, ..Default::default() }).tools_alone());
+        assert!(embed(EmbedConfig { mode: EmbedMode::Studio, chrome: false, tools: true, ..Default::default() }).tools_alone());
+    }
+
+    #[test]
+    fn the_host_words_the_tools_hover_text() {
+        let tips = [("selection".to_string(), "선택".to_string()), ("nope".to_string(), "x".to_string())].into();
+        let e = Embed { config: EmbedConfig { tool_tips: tips, ..Default::default() }, ..Default::default() };
+        assert_eq!(e.tool_tip("selection"), Some("선택"));
+        assert_eq!(e.tool_tip("type"), None, "the editor's own");
+    }
+
+    #[test]
+    fn studio_moves_and_resizes_frames_but_not_copies_or_content() {
+        use serde_json::json;
+        for f in [studio_command_allowed, studio_bare_command_allowed] {
+            assert!(f("transform.move", &json!({"dx": 10, "dy": 0})));
+            assert!(f("transform.move", &json!({"dx": 10, "dy": 0, "copy": false, "toSpread": 0})));
+            assert!(f("transform.resize", &json!({"from": [0, 0, 10, 10], "to": [0, 0, 20, 20], "distribute": false})));
+            assert!(!f("transform.move", &json!({"dx": 10, "dy": 0, "copy": true})));
+            assert!(!f("transform.move", &json!({"dx": 10, "dy": 0, "content": true})));
+            assert!(!f("transform.resize", &json!({"from": [0, 0, 10, 10], "to": [0, 0, 20, 20], "content": true})));
+            for id in ["transform.rotate", "transform.set", "transform.shear", "object.fit"] {
+                assert!(!f(id, &json!({})), "{id}");
+            }
+        }
     }
 
     mod app {
@@ -1509,7 +1626,7 @@ mod tests {
             let _ = app.session.pointer(&PointerEvent::new(PointerKind::Drag, x + 120.0, y + 90.0), v);
             let _ = app.session.pointer(&PointerEvent::new(PointerKind::Up, x + 120.0, y + 90.0), v);
             let events = app.embed_poll(0.0);
-            let [EmbedEvent::BubbleMoved { label, page, rect }] = events.as_slice() else { panic!("{events:?}") };
+            let [EmbedEvent::FreeMoved { label, page, rect }] = events.as_slice() else { panic!("{events:?}") };
             assert_eq!(label, "bubble:7.0");
             assert_eq!(*page, page_before); // the page it was on before the move
             // Not snapped to the grid: the event's rect is the group's bounds now, in that page's coordinates.
@@ -2553,6 +2670,168 @@ mod tests {
             assert!(!app.session.active().unwrap().is_dirty());
         }
 
+        // ---- place: boxes (the book cover's back page) ----
+
+        /// One page with the book cover's back-page boxes: a `place:text_0` text frame at
+        /// [40, 40, 200, 100], a `place:barcode` group of two frames, an unlabelled frame and an
+        /// `image:1` one. Not yet in embed mode. Returns (app, the text frame, the group, the
+        /// group's first child, the unlabelled frame, the image frame).
+        fn place_doc() -> (DesignApp, u64, u64, u64, u64, u64) {
+            let mut app = DesignApp::new(Session::new(), Services { inbox: Some(Inbox::default()), ..Default::default() });
+            app.run("file.new", json!({"pages": 1})).unwrap();
+            let id = |v: serde_json::Value| v["id"].as_u64().unwrap();
+            let text = id(app.run("frame.create", json!({"rect": [40, 40, 200, 100], "content": "text", "text": "뒤표지 글"})).unwrap());
+            app.run("object.label", json!({"label": "place:text_0", "ids": [text]})).unwrap();
+            let bar = id(app.run("frame.create", json!({"rect": [300, 500, 400, 560], "content": "graphic"})).unwrap());
+            let digits = id(app.run("frame.create", json!({"rect": [300, 560, 400, 580], "content": "text", "text": "979-11"})).unwrap());
+            let group = id(app.run("object.group", json!({"ids": [bar, digits]})).unwrap());
+            app.run("object.label", json!({"label": "place:barcode", "ids": [group]})).unwrap();
+            let other = id(app.run("frame.create", json!({"rect": [40, 300, 200, 400], "content": "text", "text": "가격"})).unwrap());
+            let image = id(app.run("frame.create", json!({"rect": [300, 40, 500, 200], "content": "graphic"})).unwrap());
+            app.run("object.label", json!({"label": "image:1", "ids": [image]})).unwrap();
+            app.run("selection.set", json!({"ids": []})).unwrap();
+            (app, text, group, bar, other, image)
+        }
+
+        /// [`place_doc`] as a studio's one document, 표지, not editable (as book_write's cover).
+        fn place_studio(chrome: bool) -> (DesignApp, u64, u64, u64, u64, u64) {
+            let (mut app, text, group, child, other, image) = place_doc();
+            app.embed_begin(EmbedConfig {
+                mode: EmbedMode::Studio,
+                chrome,
+                tools: false,
+                documents: vec![DocConfig { name: "표지".into(), editable: false }],
+                ..Default::default()
+            });
+            (app, text, group, child, other, image)
+        }
+
+        /// An item's bounds as a free move reports them: `[x, y, width, height]` (page 0 starts at 0).
+        fn rect_of(app: &DesignApp, id: u64) -> [f64; 4] {
+            let b = bounds(app, id);
+            [b.x0, b.y0, b.width(), b.height()]
+        }
+
+        fn free_moved(label: &str, rect: [f64; 4]) -> EmbedEvent {
+            EmbedEvent::FreeMoved { label: label.into(), page: 0, rect }
+        }
+
+        #[test]
+        fn studio_leaves_only_place_items_unlocked() {
+            for chrome in [true, false] {
+                let (app, text, group, child, other, image) = place_studio(chrome);
+                assert!(!locked(&app, text) && !locked(&app, group), "chrome: {chrome}");
+                assert!(locked(&app, child), "a place: group's children stay locked: it moves as one");
+                assert!(locked(&app, other) && locked(&app, image), "everything else, labelled or not");
+                let st = app.session.active().unwrap();
+                assert!(st.history.undo.is_empty() && !st.is_dirty());
+            }
+        }
+
+        #[test]
+        fn a_place_move_or_resize_passes_the_studio_backstop_and_reports_where() {
+            for chrome in [true, false] {
+                let (mut app, text, group, child, ..) = place_studio(chrome);
+                assert_eq!(app.embed_poll(0.0), vec![]);
+                // Through the command filter, as the selection tool's drag goes.
+                app.session.execute("transform.move", &json!({"ids": [text], "dx": 30, "dy": 20})).unwrap();
+                assert_eq!(app.embed_poll(0.1), vec![free_moved("place:text_0", [70.0, 60.0, 160.0, 60.0])], "chrome: {chrome}");
+                assert_eq!(rect_of(&app, text), [70.0, 60.0, 160.0, 60.0], "not snapped");
+                let child_was = app.session.active().unwrap().doc.item(designcraft_doc::ItemId(child)).unwrap().clone();
+                app.session.execute("transform.resize", &json!({"ids": [group], "from": [300, 500, 400, 580], "to": [280, 480, 440, 600]})).unwrap();
+                assert_eq!(app.embed_poll(0.2), vec![free_moved("place:barcode", [280.0, 480.0, 160.0, 120.0])]);
+                let child_now = app.session.active().unwrap().doc.item(designcraft_doc::ItemId(child)).unwrap().clone();
+                assert_eq!(child_now, child_was, "the group resizes by its transform; its children stay");
+                assert_eq!(app.session.active().unwrap().history.undo.len(), 2);
+                // Undo is a change like any other.
+                app.run("edit.undo", json!({})).unwrap();
+                assert_eq!(app.embed_poll(0.3), vec![free_moved("place:barcode", [300.0, 500.0, 100.0, 80.0])]);
+                assert_eq!(app.embed_poll(0.4), vec![], "reported once");
+            }
+        }
+
+        #[test]
+        fn in_studio_nothing_but_a_place_item_moves() {
+            let (mut app, text, _, child, other, image) = place_studio(false);
+            let doc = app.session.active().unwrap().doc.clone();
+            let _ = app.embed_poll(0.0);
+            for id in [other, image, child] {
+                let was = bounds(&app, id);
+                app.session.execute_trusted("object.unlockAll", &json!({})).unwrap();
+                app.session.execute("transform.move", &json!({"ids": [id], "dx": 30, "dy": 30})).unwrap();
+                assert_eq!(app.embed_poll(0.1), vec![EmbedEvent::Rejected("change")], "{id}");
+                assert_eq!(bounds(&app, id), was);
+                assert!(locked(&app, id));
+            }
+            // A place: box may move and resize, nothing else.
+            app.session.execute_trusted("transform.rotate", &json!({"ids": [text], "angle": 10})).unwrap();
+            assert_eq!(app.embed_poll(0.2), vec![EmbedEvent::Rejected("change")]);
+            assert_eq!(rect_of(&app, text), [40.0, 40.0, 160.0, 60.0]);
+            assert_eq!(app.session.active().unwrap().doc.item(designcraft_doc::ItemId(text)), doc.item(designcraft_doc::ItemId(text)));
+            // A copy or the content is refused before it runs.
+            for p in [json!({"ids": [text], "dx": 5, "dy": 5, "copy": true}), json!({"ids": [text], "dx": 5, "dy": 5, "content": true})] {
+                assert!(app.session.execute("transform.move", &p).is_err_and(|e| e.to_string().contains("not available here")), "{p}");
+            }
+        }
+
+        #[test]
+        fn a_move_of_locked_frames_in_studio_leaves_no_step() {
+            let (mut app, _, _, _, other, _) = place_studio(true);
+            let doc = app.session.active().unwrap().doc.clone();
+            let _ = app.embed_poll(0.0);
+            app.run("selection.set", json!({"ids": [other]})).unwrap();
+            app.session.execute("transform.move", &json!({"dx": 30, "dy": 30})).unwrap();
+            assert_eq!(app.embed_poll(0.1), vec![]);
+            let st = app.session.active().unwrap();
+            assert!(Arc::ptr_eq(&st.doc, &doc) && st.history.undo.is_empty() && !st.is_dirty());
+        }
+
+        #[test]
+        fn in_proofread_a_place_box_moves_freely_as_a_bubble() {
+            let (mut app, text, ..) = place_doc();
+            let grid = grid_of(&app);
+            app.embed_begin(EmbedConfig { grid: Some(grid), ..Default::default() });
+            assert!(!locked(&app, text));
+            app.session.execute("transform.move", &json!({"ids": [text], "dx": 7, "dy": 3})).unwrap();
+            assert_eq!(app.embed_poll(0.0), vec![free_moved("place:text_0", [47.0, 43.0, 160.0, 60.0])]);
+        }
+
+        #[test]
+        fn without_chrome_a_drag_moves_a_place_box_and_a_click_selects_it() {
+            let (mut app, text, _, _, other, _) = place_studio(false);
+            let mut canvas = Canvas::new(&mut app);
+            let _ = app.embed_poll(0.0);
+            canvas.drag(&mut app, (120.0, 70.0), (160.0, 100.0));
+            let events = app.embed_poll(0.1);
+            let [EmbedEvent::FreeMoved { label, page: 0, rect }] = events.as_slice() else { panic!("{events:?}") };
+            assert_eq!(label, "place:text_0");
+            // x moved by the drag; y may land a point or two off it (smart guides).
+            assert!((rect[0] - 80.0).abs() < 0.5 && (rect[1] - 70.0).abs() < 3.0, "{rect:?}");
+            assert_eq!(rect_of(&app, text), *rect);
+            // A click (no drag) selects it, and names the paragraph under it as anywhere else.
+            app.run("selection.set", json!({"ids": []})).unwrap();
+            let c = bounds(&app, text).center();
+            let at = Canvas::screen(&app, on_canvas(&app, c.x, c.y));
+            canvas.tap(&mut app, at);
+            let events = app.embed_poll(0.2);
+            assert!(matches!(events.as_slice(), [EmbedEvent::ParagraphSelected { .. }]), "{events:?}");
+            assert_eq!(app.session.active().unwrap().selection.items, [designcraft_doc::ItemId(text)]);
+            // Selected, an arrow nudges it.
+            let was = rect_of(&app, text);
+            let key =
+                egui::Event::Key { key: egui::Key::ArrowRight, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+            canvas.frame(&mut app, vec![key]);
+            assert_eq!(app.embed_poll(0.25), vec![free_moved("place:text_0", [was[0] + 1.0, was[1], was[2], was[3]])]);
+            // A drag on a locked frame moves nothing and leaves no step.
+            let doc = app.session.active().unwrap().doc.clone();
+            let undo = app.session.active().unwrap().history.undo.len();
+            let o = bounds(&app, other).center();
+            canvas.drag(&mut app, (o.x, o.y), (o.x + 40.0, o.y + 30.0));
+            assert_eq!(app.embed_poll(0.3), vec![]);
+            let st = app.session.active().unwrap();
+            assert!(st.doc == doc && st.history.undo.len() == undo);
+        }
+
         // ---- formulaSelected: a click on a typeset formula in 교정/교열 ----
 
         /// A text frame holding three inline 24×40 pt objects, each taller than its line as a
@@ -2696,6 +2975,15 @@ mod tests {
                 self.frame(app, vec![egui::Event::PointerMoved(p), button(p, true)]);
                 self.frame(app, vec![egui::Event::PointerMoved(to)]);
                 self.frame(app, vec![button(to, false)]);
+                self.frame(app, vec![]);
+            }
+
+            /// A primary press at `p` and its release, without moving: a click (in one frame, as
+            /// each frame here is a second later than the last, past egui's click duration).
+            fn tap(&mut self, app: &mut DesignApp, p: egui::Pos2) {
+                let button =
+                    |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                self.frame(app, vec![egui::Event::PointerMoved(p), button(p, true), button(p, false)]);
                 self.frame(app, vec![]);
             }
 
@@ -3096,7 +3384,7 @@ mod tests {
                 let (was, _) = rects(&app, bubble);
                 canvas.drag(&mut app, (w / 2.0, h / 2.0), (w / 2.0 + 40.0, h / 2.0 + 30.0));
                 let events = app.embed_poll(0.1);
-                let [EmbedEvent::BubbleMoved { label, page: 0, rect }] = events.as_slice() else { panic!("{events:?}") };
+                let [EmbedEvent::FreeMoved { label, page: 0, rect }] = events.as_slice() else { panic!("{events:?}") };
                 assert_eq!(label, "bubble:1");
                 assert!((rect[0] - (was[0] + 40.0)).abs() < 0.5, "{rect:?} vs {was:?}");
                 assert_eq!(rects(&app, picture), pic, "the picture stays as it was");
@@ -3107,7 +3395,7 @@ mod tests {
                 let c = (was[0] + was[2] / 2.0, was[1] + was[3] / 2.0);
                 canvas.drag(&mut app, c, (c.0 - 20.0, c.1));
                 let events = app.embed_poll(0.2);
-                assert!(matches!(events.as_slice(), [EmbedEvent::BubbleMoved { .. }]), "{events:?}");
+                assert!(matches!(events.as_slice(), [EmbedEvent::FreeMoved { .. }]), "{events:?}");
                 assert_eq!(rects(&app, picture), pic);
             }
         }
@@ -3167,6 +3455,49 @@ mod tests {
                 for label in ["Type Tool (T)", "Pen Tool (P)", "Rectangle Frame Tool (F)"] {
                     assert!(!shown(&h, label), "{label}");
                 }
+            }
+
+            #[test]
+            fn a_studio_without_chrome_draws_its_three_tools_when_the_host_asks() {
+                let (app, ..) = place_studio(false);
+                assert!(!shown(&window(app), "Selection Tool (V)"), "none by default (tools: false)");
+                let (mut app, ..) = place_studio(false);
+                let docs = vec![DocConfig { name: "표지".into(), editable: false }];
+                app.embed_begin(EmbedConfig { mode: EmbedMode::Studio, chrome: false, tools: true, documents: docs, ..Default::default() });
+                let h = window(app);
+                for label in ["Selection Tool (V)", "Hand Tool (H)", "Zoom Tool (Z)"] {
+                    assert!(shown(&h, label), "{label}");
+                }
+                for label in ["Type Tool (T)", "Fill (X)", "Toggle double column"] {
+                    assert!(!shown(&h, label), "{label}");
+                }
+                assert_eq!(crate::test_window::panel_rect(&h, "tools").width(), 8.0 + crate::toolbar::BTN + 8.0);
+            }
+
+            #[test]
+            fn the_hosts_tooltips_replace_the_editors_own() {
+                let tips = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+                let (mut app, ..) = embedded();
+                app.embed_begin(EmbedConfig { tool_tips: tips(&[("type", "글자 고치기"), ("pen", "없는 도구")]), ..Default::default() });
+                let h = window(app);
+                assert!(shown(&h, "글자 고치기") && !shown(&h, "Type Tool (T)"));
+                assert!(shown(&h, "Selection Tool (V)"), "a tool the host didn't name keeps its own");
+                let (mut app, ..) = place_studio(false);
+                let docs = vec![DocConfig { name: "표지".into(), editable: false }];
+                let t = tips(&[("selection", "선택 (V)"), ("hand", "손"), ("zoom", "확대")]);
+                app.embed_begin(EmbedConfig {
+                    mode: EmbedMode::Studio,
+                    chrome: false,
+                    tools: true,
+                    documents: docs,
+                    tool_tips: t,
+                    ..Default::default()
+                });
+                let h = window(app);
+                for label in ["선택 (V)", "손", "확대"] {
+                    assert!(shown(&h, label), "{label}");
+                }
+                assert!(!shown(&h, "Hand Tool (H)"));
             }
 
             #[test]

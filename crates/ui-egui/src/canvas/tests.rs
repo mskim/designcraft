@@ -1426,6 +1426,7 @@ fn chromeless_harness(studio: bool) -> Harness<'static, DesignApp> {
         EmbedConfig {
             mode: EmbedMode::Studio,
             chrome: false,
+            tools: false,
             documents: vec![DocConfig { name: "본문".into(), editable: true }],
             ..Default::default()
         }

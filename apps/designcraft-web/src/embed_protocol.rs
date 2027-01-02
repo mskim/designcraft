@@ -51,7 +51,14 @@ fn parse_load(v: &Value) -> Option<HostMessage> {
             .and_then(Value::as_object)
             .map(|m| m.iter().map(|(k, f)| (k.clone(), f.get("v").and_then(Value::as_str).unwrap_or("").to_string())).collect())
             .unwrap_or_default(),
-        tools: v.get("tools").and_then(Value::as_bool).unwrap_or(true),
+        // The tools panel: 교정/교열's unless the host says not; a studio's (without chrome) only when asked.
+        tools: v.get("tools").and_then(Value::as_bool).unwrap_or(mode == EmbedMode::Proofread),
+        // The host's hover text per tool id; anything that isn't a string is left out.
+        tool_tips: v
+            .get("toolTips")
+            .and_then(Value::as_object)
+            .map(|m| m.iter().filter_map(|(k, t)| Some((k.clone(), t.as_str()?.to_string()))).collect())
+            .unwrap_or_default(),
         ..Default::default()
     };
     if mode == EmbedMode::Proofread {
@@ -144,7 +151,7 @@ pub fn event(e: &EmbedEvent) -> Value {
             }
             m
         }
-        EmbedEvent::BubbleMoved { label, page, rect: [x, y, width, height] } => {
+        EmbedEvent::FreeMoved { label, page, rect: [x, y, width, height] } => {
             json!({"type": "frameMoved", "label": label, "page": page, "rect": {"x": x, "y": y, "width": width, "height": height}})
         }
         EmbedEvent::ContentMoved { label, page, frame, content } => {
@@ -303,6 +310,43 @@ mod tests {
     }
 
     #[test]
+    fn a_studio_load_shows_no_tools_panel_unless_asked() {
+        let tools = |extra: Value| {
+            let mut m = json!({"type": "load", "mode": "studio", "chrome": false, "documentUrl": "/b.designcraft"});
+            if let (Some(o), Some(e)) = (m.as_object_mut(), extra.as_object()) {
+                o.extend(e.clone());
+            }
+            match parse(&m) {
+                Some(HostMessage::LoadStudio { config, .. }) => Some(config.tools),
+                _ => None,
+            }
+        };
+        assert_eq!(tools(json!({})), Some(false));
+        assert_eq!(tools(json!({"tools": true})), Some(true));
+        assert_eq!(tools(json!({"tools": false})), Some(false));
+    }
+
+    #[test]
+    fn a_load_carries_the_hosts_tooltips_in_either_mode() {
+        let tips = json!({"selection": "선택 (V)", "hand": "손", "zoom": 3, "nope": "무시"});
+        let Some(HostMessage::Load { config, .. }) = parse(&json!({"type": "load", "documentUrl": "/d", "toolTips": tips.clone()})) else {
+            panic!("not a load");
+        };
+        assert_eq!(config.tool_tips.get("selection").map(String::as_str), Some("선택 (V)"));
+        assert_eq!(config.tool_tips.get("hand").map(String::as_str), Some("손"));
+        assert!(!config.tool_tips.contains_key("zoom"), "not a string");
+        let Some(HostMessage::LoadStudio { config, .. }) = parse(&json!({"type": "load", "mode": "studio", "documentUrl": "/d", "toolTips": tips}))
+        else {
+            panic!("not a studio load");
+        };
+        assert_eq!(config.tool_tips.get("hand").map(String::as_str), Some("손"));
+        let Some(HostMessage::Load { config, .. }) = parse(&json!({"type": "load", "documentUrl": "/d"})) else {
+            panic!("not a load");
+        };
+        assert!(config.tool_tips.is_empty(), "the editor's own");
+    }
+
+    #[test]
     fn a_studio_load_shows_the_chrome_unless_told_not_to() {
         let chrome = |extra: Value| {
             let mut m = json!({"type": "load", "mode": "studio", "documentUrl": "/b.designcraft"});
@@ -401,10 +445,19 @@ mod tests {
 
     #[test]
     fn a_bubble_move_is_a_frame_moved_with_a_rect_and_page() {
-        let e = EmbedEvent::BubbleMoved { label: "bubble:7.0".into(), page: 1, rect: [120.0, 90.0, 140.5, 60.0] };
+        let e = EmbedEvent::FreeMoved { label: "bubble:7.0".into(), page: 1, rect: [120.0, 90.0, 140.5, 60.0] };
         assert_eq!(
             event(&e),
             json!({"type": "frameMoved", "label": "bubble:7.0", "page": 1, "rect": {"x": 120.0, "y": 90.0, "width": 140.5, "height": 60.0}})
+        );
+    }
+
+    #[test]
+    fn a_place_move_is_a_frame_moved_with_a_rect_and_page_as_a_bubbles() {
+        let e = EmbedEvent::FreeMoved { label: "place:barcode".into(), page: 0, rect: [320.5, 540.0, 120.0, 80.0] };
+        assert_eq!(
+            event(&e),
+            json!({"type": "frameMoved", "label": "place:barcode", "page": 0, "rect": {"x": 320.5, "y": 540.0, "width": 120.0, "height": 80.0}})
         );
     }
 

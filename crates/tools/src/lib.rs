@@ -234,6 +234,11 @@ pub struct ToolContext<'a> {
     pub stroke_in_front: bool,
     /// Natural size, in points, of the graphic loaded in the place cursor.
     pub loaded: Option<(f64, f64)>,
+    /// Whether the Selection tool reaches a frame's content: its content grabber, a double-click
+    /// into the frame, a press on the selected content. False (book_write's design studio, which
+    /// moves frames only): a press anywhere on a frame takes the frame, and its content can't be
+    /// selected there.
+    pub content: bool,
 }
 
 impl ToolContext<'_> {

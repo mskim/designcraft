@@ -144,6 +144,7 @@ pub(super) fn guide_spot(app: &DesignApp, xf: &Xf, g: &GuideDrag) -> Option<Guid
         unit: app.ui.units,
         stroke_in_front: false,
         loaded: None,
+        content: true,
     };
     let s = designcraft_tools::snap::snap(
         &cx,
@@ -409,6 +410,7 @@ pub(super) fn over_item(app: &DesignApp, xf: &Xf, p: Pos2) -> bool {
         unit: app.ui.units,
         stroke_in_front: false,
         loaded: None,
+        content: true,
     };
     cx.hit(xf.to_canvas(p)).is_some()
 }

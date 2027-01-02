@@ -65,6 +65,7 @@ fn ctx_on<'a>(doc: &'a Document, sel: &'a Selection, cache: &'a Cache, layout: &
         unit: Unit::Points,
         stroke_in_front: false,
         loaded: None,
+        content: true,
     }
 }
 

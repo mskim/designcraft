@@ -20,6 +20,7 @@ fn ctx<'a>(d: &'a Document, s: &'a Selection, c: &'a Cache, l: &'a CanvasLayout)
         unit: Unit::Points,
         stroke_in_front: false,
         loaded: None,
+        content: true,
     }
 }
 

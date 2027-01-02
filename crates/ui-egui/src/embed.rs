@@ -2832,6 +2832,51 @@ mod tests {
             assert!(st.doc == doc && st.history.undo.len() == undo);
         }
 
+        /// The placed graphic's transform in its frame (graphic → frame space).
+        fn graphic_in(app: &DesignApp, id: u64) -> [f64; 6] {
+            let i = app.session.active().unwrap().doc.item(designcraft_doc::ItemId(id)).unwrap().clone();
+            graphic_xf(&i).unwrap()
+        }
+
+        #[test]
+        fn in_studio_a_press_anywhere_on_a_place_image_takes_the_frame_never_its_picture() {
+            let (mut app, ..) = place_doc();
+            let frame = app.run("frame.create", json!({"rect": [300, 250, 500, 430], "content": "graphic"})).unwrap()["id"].as_u64().unwrap();
+            app.run("file.place", json!({"base64": png_base64(), "name": "a.png", "frame": frame})).unwrap();
+            app.run("object.label", json!({"label": "place:image_1", "ids": [frame]})).unwrap();
+            app.run("selection.set", json!({"ids": []})).unwrap();
+            let docs = vec![DocConfig { name: "표지".into(), editable: false }];
+            app.embed_begin(EmbedConfig { mode: EmbedMode::Studio, chrome: false, tools: true, documents: docs, ..Default::default() });
+            let mut canvas = Canvas::new(&mut app);
+            let _ = app.embed_poll(0.0);
+            let inside = graphic_in(&app, frame);
+            let centre = |app: &DesignApp| bounds(app, frame).center();
+            // No content grabber, selected or hovered.
+            let c = centre(&app);
+            app.run("selection.set", json!({"ids": [frame]})).unwrap();
+            assert!(app.session.content_grabbers(Some(on_canvas(&app, c.x, c.y)), app.view_info()).is_empty());
+            app.run("selection.set", json!({"ids": []})).unwrap();
+            // Off the centre, unselected; then at the centre, selected; then with its content
+            // selected some other way: each drag moves the frame, the picture with it.
+            let mut was = rect_of(&app, frame);
+            for (k, content) in [(0, false), (1, false), (2, true)] {
+                if content {
+                    app.run("selection.set", json!({"ids": [frame], "content": true})).unwrap();
+                }
+                let c = centre(&app);
+                let from = if k == 0 { (c.x - 60.0, c.y - 50.0) } else { (c.x, c.y) };
+                canvas.drag(&mut app, from, (from.0 + 40.0, from.1 + 20.0));
+                let events = app.embed_poll(0.1 + k as f64);
+                let [EmbedEvent::FreeMoved { label, page: 0, rect }] = events.as_slice() else { panic!("press {k}: {events:?}") };
+                assert_eq!(label, "place:image_1");
+                assert!((rect[0] - (was[0] + 40.0)).abs() < 0.5 && (rect[2] - was[2]).abs() < 1e-6, "press {k}: {rect:?} vs {was:?}");
+                assert_eq!(graphic_in(&app, frame), inside, "press {k}: the picture stays put in its frame");
+                let sel = &app.session.active().unwrap().selection;
+                assert!(sel.items == [designcraft_doc::ItemId(frame)] && !sel.content, "press {k}: the frame is selected, not its picture");
+                was = *rect;
+            }
+        }
+
         // ---- formulaSelected: a click on a typeset formula in 교정/교열 ----
 
         /// A text frame holding three inline 24×40 pt objects, each taller than its line as a

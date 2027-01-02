@@ -274,6 +274,14 @@ over several documents, as tabs, where only paragraph-style definitions may chan
   move or resize of anything else (a locked frame, a `place:` group's child) changes nothing
   and leaves no undo step, and the backstop undoes one that gets through. A `place:` box
   rotated, sheared or flipped, or changed any other way, is `rejected` (`"change"`).
+- **Frames, never their content.** Studio's selection tool has no content grabber (none is
+  shown, selected or hovered), a double-click doesn't go into a frame, and a press on a frame's
+  picture takes the frame (`ToolContext::content` false, from `DesignApp::view_info`). So a
+  `place:image_…` box holding a photo drags by any point of it, its centre too, whether it was
+  selected or not, its handles resize the frame, and the picture moves with the frame, where it
+  sat in it. Its content can't be selected with the pointer; if it is selected some other way
+  (`selection.set` with `content`), a press on it selects the frame again. 교정/교열's image and
+  picture frames are as before (their content grabber, `contentMoved`).
 - **Paragraph-style edits only,** through `style.paragraph.edit` with only the allow-listed
   attributes: characters `fontFamily`, `fontStyle`, `size`, `tracking`, `fill`; paragraph
   `align`, `leftIndent`, `rightIndent`, `firstLineIndent` (`STUDIO_CHARS` / `STUDIO_PARA`). No

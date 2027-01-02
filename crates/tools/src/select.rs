@@ -431,7 +431,7 @@ const GRABBER_PX: f64 = 9.0;
 /// too small to drag around the grabber have none.
 pub fn grabber_center(cx: &ToolContext, id: ItemId) -> Option<Point> {
     let it = cx.doc.item(id)?;
-    if it.locked || !holds_content(it) {
+    if it.locked || !holds_content(it) || !cx.content {
         return None;
     }
     let b = cx.item_canvas_xf(id)?.transform_rect_bbox(it.bounds());
@@ -466,7 +466,8 @@ pub fn grabber_at(cx: &ToolContext, p: Point) -> Option<ItemId> {
 /// there with the Selection tool moves the content, as in InDesign, where the pointer turns into a
 /// hand over it.
 fn on_selected_content(cx: &ToolContext, p: Point) -> bool {
-    cx.selection.content
+    cx.content
+        && cx.selection.content
         && cx.hit(p).is_some_and(|(_, id)| {
             let id = cx.doc.top_level_of(id).unwrap_or(id);
             cx.selection.contains(id) && cx.doc.item(id).is_some_and(holds_content)
@@ -516,7 +517,7 @@ pub fn handles(r: Rect) -> [Point; 8] {
 /// The selected placed graphic (content selection of one graphic frame) and its bounds on the canvas.
 fn selected_graphic(cx: &ToolContext) -> Option<(ItemId, Rect)> {
     let [id] = cx.selection.items.as_slice() else { return None };
-    if !cx.selection.content || !matches!(cx.doc.item(*id)?.content, Content::Graphic(_)) {
+    if !cx.content || !cx.selection.content || !matches!(cx.doc.item(*id)?.content, Content::Graphic(_)) {
         return None;
     }
     Some((*id, content_bounds(cx)?))
@@ -925,16 +926,18 @@ impl SelectionTool {
                     }
                 } else if !cx.selection.contains(id)
                     || (self.direct && !cx.selection.content && (cx.selection.items.len() > 1 || cx.doc.item(id).is_some_and(holds_content)))
+                    || (!cx.content && cx.selection.content)
                 {
+                    // Without content (`ToolContext::content` false), a press on selected content takes the frame.
                     // Direct Selection on a selected frame selects its content (a graphic or pasted-in items),
                     // and on one of several selected objects just that object.
-                    out.push(Action::Exec("selection.set".into(), json!({"ids": [id.0], "content": self.direct})));
+                    out.push(Action::Exec("selection.set".into(), json!({"ids": [id.0], "content": self.direct && cx.content})));
                 } else if !self.direct && cx.selection.items.len() > 1 {
                     // InDesign: a click on one of several selected objects makes it the
                     // key object, on release so that a drag still moves them all.
                     self.key_release = Some(id.0);
                 }
-                let content = self.direct || on_selected_content(cx, p);
+                let content = (self.direct && cx.content) || on_selected_content(cx, p);
                 self.drag = Drag::Pending { start: p, hit: true, content };
                 let _ = sr;
                 out
@@ -1296,6 +1299,7 @@ impl Tool for SelectionTool {
         // The second press of a double click on a frame with content: toggle between the frame and
         // its content.
         if !self.direct
+            && cx.content
             && matches!(ev.kind, PointerKind::Down | PointerKind::DoubleClick)
             && ev.click_count() == 2
             && let Some(id) = cx.hit(p).map(|(_, id)| cx.doc.top_level_of(id).unwrap_or(id))

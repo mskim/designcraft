@@ -44,6 +44,8 @@ impl DesignApp {
             // as its Control and Properties fields do.
             unit: self.session.active().map_or(self.ui.units, |st| st.doc.settings.horizontal_units),
             stroke_in_front: self.ui.stroke_front,
+            // Studio moves frames only (`place:` boxes): no content grabber, no content selection.
+            content: !self.embed.as_ref().is_some_and(crate::embed::Embed::studio),
         }
     }
 

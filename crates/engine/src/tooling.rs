@@ -39,11 +39,13 @@ pub struct ViewInfo {
     pub unit: Unit,
     /// The toolbox's Stroke box is in front (X): colour tools apply to strokes.
     pub stroke_in_front: bool,
+    /// The Selection tool reaches frames' content ([`ToolContext::content`]); false: frames only.
+    pub content: bool,
 }
 
 impl ViewInfo {
     pub const fn at_zoom(zoom: f64) -> Self {
-        Self { zoom, snap: SnapView::FACTORY, unit: Unit::Points, stroke_in_front: false }
+        Self { zoom, snap: SnapView::FACTORY, unit: Unit::Points, stroke_in_front: false, content: true }
     }
 }
 
@@ -111,6 +113,7 @@ impl Session {
             unit: view.unit,
             stroke_in_front: view.stroke_in_front,
             loaded: self.loaded.map(|l| l.size),
+            content: view.content,
         };
         Some(f(self, &cx))
     }
